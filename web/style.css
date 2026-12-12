@@ -1655,3 +1655,21 @@ button.combo-option.selected {
     transition: none !important;
   }
 }
+
+.import-tabs { margin-bottom: 16px; }
+.discovery-pane { display: grid; gap: 12px; }
+.discovery-pane > button { justify-self: start; }
+.discovery-examples { flex-wrap: wrap; }
+.discovery-examples button { border-radius: 999px; font-size: 12px; }
+.discovery-card { display: grid; gap: 8px; }
+.discovery-card h3, .discovery-card p, .discovery-pane > p { margin: 0; overflow-wrap: anywhere; }
+.discovery-card small { color: var(--fg-muted); overflow-wrap: anywhere; }
+.discovery-card-head { display: flex; gap: 8px; align-items: center; }
+.discovery-card .buttons { justify-content: space-between; }
+.discovery-card a { color: var(--fg-muted); overflow-wrap: anywhere; }
+.install-config { padding: 12px; border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-subtle); white-space: pre-wrap; overflow-wrap: anywhere; }
+.discovery-review .probe-choice { display: flex; flex-direction: row; align-items: center; gap: 8px; }
+.inbox-banner { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; padding: 12px 14px; margin-bottom: 12px; border: 1px solid var(--border-subtle); border-radius: 10px; background: var(--bg-subtle); }
+.nav.inbox-nav { background: var(--bg-subtle); font-weight: 650; }
+.nav.inbox-nav .nav-count { font-weight: 700; }
+.classification-review { max-height: 85vh; overflow: auto; }

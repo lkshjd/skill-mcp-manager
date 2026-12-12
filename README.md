@@ -35,7 +35,7 @@
 | 能力模块 | 说明 |
 | :--- | :--- |
 | **🎛️ 多端独立矩阵开关** | 一页管理 **7 大主流 Agent**（Claude Code、Codex、Cursor、Gemini CLI、Antigravity、Windsurf、OpenCode）+ 项目级适配器；每个客户端独立目录软链（Windows 自动用免管理员权限 **Junction** + 占用退避重试），关掉谁就彻底隔离谁，绝不串台 |
-| **🤖 自主查证与修复的 AI 助理** | 内置 `web_search`、`fetch_url`、`check_path`、`probe_mcp`、`read_skill`、`preview_github_skill` 通用 Agent 工具箱；支持**一键中文分类整理、重复清理、配置体检、勾选问题一键 AI 修复、粘贴 GitHub 链接或零散片段万能导入** |
+| **🤖 自主查证与修复的 AI 助理** | 内置 `search_catalog`、`web_search`、`fetch_url`、`check_path`、`probe_mcp`、`read_skill`、`preview_github_skill` 通用 Agent 工具箱；支持**一键中文分类整理、重复清理、配置体检、勾选问题一键 AI 修复、粘贴 GitHub 链接或零散片段万能导入** |
 | **🔌 6 大 AI 协议开箱即用** | **Codex SDK**（本机免配）、**OpenAI Chat**（`/v1/chat/completions`）、**OpenAI Responses**（`/v1/responses`）、**Claude Messages**（`/v1/messages`）、**Google Gemini**（`/v1beta/...:generateContent`）、**Azure OpenAI**，内置 DeepSeek / OpenRouter / SiliconFlow / 通义 / 智谱 / Kimi / Ollama 一键预设 |
 | **🛡️ 无损编辑 + 时光机回滚** | JSONC（`jsonc-parser`）与 TOML（`toml-eslint-parser`）精准局部 patch，**完整保留原有注释与非受管配置**；每次写入前自动快照 + WAL 崩溃恢复 + 外部修改冲突检测，卸载/修改随时一键回滚 |
 | **🔐 凭据自动脱敏隔离** | 扫描时自动把敏感 Token / API Key 抽离至 `~/.agents/.smm/.env.local`（`${ENV_VAR}` 引用），喂给 AI 的索引与报错全程脱敏，**明文密钥永不进入模型上下文** |
@@ -43,6 +43,14 @@
 | **🎨 双主题 Studio UI** | 现代浅色 / 深色（Linear / Raycast 风格）一键切换，粘性资产列、场景 Profile 一键切换、实时 MCP 握手验活、零外部 CDN（严格 CSP） |
 
 ---
+
+### AI 发现与安装
+
+在「导入资产 → AI 发现与安装」描述用途。助理从 skills.sh、GitHub、官方 MCP Registry 和 npm 目录筛选，最多显示 5 条推荐。Smithery、PulseMCP 和 Glama 的公开索引用于补充比对。也可以打开「热门精选速览」，查看 skills.sh 榜单和官方 Registry 精选，无需调用 AI。
+
+点击「选择并安装」后，可审阅实际 MCP 命令、URL 和环境变量，或查看 Skill 的固定提交与目录。安装后进入「新添加」，客户端默认全部关闭。可以在那里手动分发、确认 AI 分类建议、手动归类或卸载。MCP 连通性探测需要单独勾选或点击。它可能执行审阅过的本地命令。手动启用资产时，原生模式按客户端约定渲染配置，管理器的资产定义保留环境变量引用。
+
+凭据库使用独立的本地 `vault.key` 加密 `.env.local`。旧版 dotenv 文件仍可读取，并在下次写入凭据时转为加密格式。跨机器迁移可重新录入凭据。请将 `.env.local` 和 `vault.key` 都排除在版本控制外。
 
 ## ⚡ 快速开始
 
@@ -144,12 +152,13 @@ flowchart TB
 │   ├── adapters.json       # 声明式客户端适配表
 │   ├── ai.json             # AI 助理协议、端点与模型配置（不含密钥）
 │   └── gateway.json        # 1MCP 网关模式状态
-├── .env.local              # 本机凭据库（0600 权限，绝不入 Git、绝不暴露给 AI）
+├── .env.local              # 本机加密凭据库（0600 权限）
+├── vault.key               # 本机凭据解密密钥（0600 权限）
 ├── snapshots/              # 每次变更自动记录的时光机快照
 └── workspace/              # AI 助理只读工作区（inventory.json / previews.json / proposals.jsonl）
 ```
 
-> **多机同步技巧**：将 `~/.agents/.smm/skills/` 与 `~/.agents/.smm/registry/` 托管到你的私有 Git 仓库（忽略 `.env.local`），换新机器拉取后补填密钥并点一次「同步」即可完整复刻。
+> **多机同步技巧**：将 `~/.agents/.smm/skills/` 与 `~/.agents/.smm/registry/` 托管到你的私有 Git 仓库（忽略 `.env.local` 和 `vault.key`），换新机器拉取后补填密钥并点一次「同步」即可完整复刻。
 
 ---
 

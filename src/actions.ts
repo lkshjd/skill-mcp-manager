@@ -2,14 +2,14 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { mkdtemp, rm, realpath } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { simpleGit } from 'simple-git';
 import { z } from 'zod';
 import { defaults, decode, object, parseConfig } from './adapters.js';
-import { gatewayState, installMcp, migrateLegacySkills, render, skillMeta, syncPlan, vault } from './core.js';
-import { asset, definition, id, type Definition, type Mcp } from './schema.js';
+import { gatewayState, installMcp, migrateLegacySkills, render, skillMeta, secretFile, syncPlan, vault } from './core.js';
+import { asset, definition, newAssetMetadata, id, type Definition, type Mcp } from './schema.js';
 import { capture, digest, dirs, file, inside, json, notes, type Change, Store } from './storage.js';
 
 export async function probe(config: Definition) {
@@ -159,16 +159,24 @@ async function checkout<T>(input: string, commit: string | undefined, run: (root
   }).env({ ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:GIT_|EDITOR$|VISUAL$|PAGER$)/i.test(key))), ...gitEnvironment, ...(proxy ? { HTTPS_PROXY: proxy } : {}) });
   try {
     const checkout = join(temporary, 'repo');
-    await git.clone(remote, checkout, ['--depth', '1', ...(branch ? ['--branch', branch] : [])]);
-    const revision = (await git.cwd(checkout).revparse(['HEAD'])).trim();
-    if (commit && revision !== commit) throw Error('仓库版本已更新，请重新预览');
+    if (commit) {
+      await mkdir(checkout);
+      await git.cwd(checkout).init();
+      await git.fetch([remote, commit, '--depth=1', '--no-tags']);
+      await git.checkout(['--detach', 'FETCH_HEAD']);
+    } else {
+      await git.clone(remote, checkout, ['--depth', '1', ...(branch ? ['--branch', branch] : [])]);
+      await git.cwd(checkout);
+    }
+    const revision = (await git.revparse(['HEAD'])).trim();
+    if (commit && revision !== commit) throw Error('无法检出已确认的提交，请重新预览');
     return await run(await realpath(checkout), repo.replace(/\.git$/, ''), revision, sub);
   } catch (error) {
     throw Error(forModel((error as Error).message, proxy ? [proxy] : []));
   } finally { await rm(temporary, { recursive: true, force: true }); }
 }
 
-export async function fetchPreview(url: string) {
+export async function fetchPreview(url: string, slug?: string) {
   return checkout(url, undefined, async (root, name, commit, sub) => {
     const skills: { directory: string; name: string; description: string }[] = [];
     async function discover(directory: string, depth: number) {
@@ -177,7 +185,9 @@ export async function fetchPreview(url: string) {
       const children = await dirs(path);
       if (children.some(child => child.isFile() && child.name === 'SKILL.md')) {
         const meta = await skillMeta(path, basename(directory) || name);
-        skills.push({ directory, name: meta.name, description: meta.description.slice(0, 240) });
+        if (!slug || [basename(directory) || name, meta.name].some(value => value.toLowerCase() === slug.toLowerCase())) {
+          skills.push({ directory, name: meta.name, description: meta.description.slice(0, 240) });
+        }
         return;
       }
       if (depth <= 0) return;
@@ -206,12 +216,12 @@ export async function stageSkill(store: Store, name: string, url: string, direct
   });
 }
 
-export async function importSkill(store: Store, name: string, url: string, directory: string, commit: string, agents: string[]) {
+export async function importSkill(store: Store, name: string, url: string, directory: string, commit: string, agents: string[], metadata: { name?: string; summary?: string } = {}) {
   const staged = await stageSkill(store, name, url, directory, commit);
   return store.locked(async () => {
     const state = await store.state();
     if (state.skills.some(item => item.id.toLowerCase() === name.toLowerCase())) throw Error('已有同名 Skill');
-    const record = asset.parse({ id: name, name, source: url, enabled: agents });
+    const record = asset.parse({ ...newAssetMetadata(metadata.summary), id: name, name: metadata.name ?? name, source: url, sourceCommit: commit, sourceDirectory: directory, enabled: agents });
     state.skills.push(record);
     const changes = agents.length ? await syncPlan(store, state, undefined, [staged]) : [];
     return store.commit('导入 Skill ' + name, [staged, ...changes, ...await store.registryChanges(state)]);
@@ -231,11 +241,18 @@ export function parseImport(text: string) {
   return Object.entries(servers).map(([name, value]) => ({ name: id.parse(name), config: decode(adapter, value) }));
 }
 
-export async function importMcp(store: Store, name: string, config: unknown) {
+export async function importMcp(store: Store, name: string, config: unknown, metadata: { name?: string; source?: string; summary?: string } = {}, credentials: Record<string, string> = {}) {
   return store.locked(async () => {
     const state = await store.state();
-    const secrets = await installMcp(store, state, name, config);
-    return store.commit('导入 MCP ' + name, [secrets, ...await store.registryChanges(state)]);
+    const previous = await vault(store);
+    for (const [key, value] of Object.entries(credentials)) {
+      if (previous[key] !== undefined && previous[key] !== value) throw Error('凭据已存在：' + key);
+    }
+    const values = { ...previous, ...credentials };
+    installMcp(state, name, config, values, metadata);
+    const changes = await store.registryChanges(state);
+    if (JSON.stringify(previous) !== JSON.stringify(values)) changes.push(await store.change(store.secrets, file(await secretFile(store, values))));
+    return store.commit('导入 MCP ' + name, changes);
   });
 }
 
@@ -243,7 +260,7 @@ export async function view(store: Store) {
   await migrateLegacySkills(store);
   const [state, agents, values, gateway] = await Promise.all([store.state(), store.adapters(), vault(store), gatewayState(store)]);
   return { skills: state.skills.map(({ owned, ...item }) => ({ ...item,
-    enabled: [...new Set([...item.enabled, ...agents.filter(agent => agent.direct && !owned[agent.id]).map(agent => agent.id)])],
+    enabled: [...new Set([...item.enabled, ...agents.filter(agent => agent.direct && !item.addedAt && !owned[agent.id]).map(agent => agent.id)])],
   })), mcps: state.mcps.map(publicMcp), profiles: state.profiles.map(item => item.name),
     agents: agents.map(({ id, label, direct, style }) => ({ id, label, direct, skillToggle: !direct || style === 'codex' })),
     secrets: Object.keys(values).sort(), gatewayPort: gateway.port,

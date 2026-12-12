@@ -21,7 +21,14 @@ export const fields = z.object({
   category: z.string().max(80).optional(), tags: z.array(z.string().max(80)).max(20).optional(),
   summary: z.string().max(300).optional(),
 });
+export const inboxCategory = '新添加';
+export function newAssetMetadata(summary = '') {
+  return { category: inboxCategory, addedAt: new Date().toISOString(), summary: summary.slice(0, 300) };
+}
 export const asset = fields.extend({
+  addedAt: z.iso.datetime().optional(),
+  sourceCommit: z.string().regex(/^[a-f0-9]{40}$/).optional(),
+  sourceDirectory: z.string().optional(),
   id, name: z.string(), description: z.string().default(''), source: z.string().optional(),
   enabled: z.array(id).default([]), owned: z.record(id, z.string()).default({}),
 });

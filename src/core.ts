@@ -1,10 +1,11 @@
 import { join, resolve } from 'node:path';
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { lstat, readFile, realpath, writeFile } from 'node:fs/promises';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { parseEnv } from 'node:util';
 import matter from 'gray-matter';
 import { z } from 'zod';
 import { decode, defaults, encode, object, parseConfig, patchConfig, type Edit, type Obj } from './adapters.js';
-import { asset, definition, id, mcp, type Adapter, type Definition, type State } from './schema.js';
+import { asset, definition, id, mcp, newAssetMetadata, type Adapter, type Definition, type State } from './schema.js';
 import { capture, data, digest, dirs, file, fingerprint, json, missing, notes, Store, type Change, type Entry } from './storage.js';
 
 const ref = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
@@ -29,22 +30,33 @@ export function secretNames(text: string) {
 }
 
 export async function vault(store: Store) {
-  return parseEnv(await notes(store.secrets) ?? '') as Record<string, string>;
+  const text = await notes(store.secrets) ?? '';
+  const marker = '# smm-encrypted-v1\n';
+  if (!text.startsWith(marker)) return parseEnv(text) as Record<string, string>;
+  const key = await readFile(join(store.private, 'vault.key'));
+  const blob = Buffer.from(text.slice(marker.length).trim(), 'base64');
+  const cipher = createDecipheriv('aes-256-gcm', key, blob.subarray(0, 12));
+  cipher.setAuthTag(blob.subarray(12, 28));
+  return JSON.parse(Buffer.concat([cipher.update(blob.subarray(28)), cipher.final()]).toString('utf8')) as Record<string, string>;
 }
 
-export function secretFile(values: Record<string, string>) {
-  return Object.entries(values).sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => {
-    if (!/^[a-zA-Z_]\w*$/.test(key)) throw Error('环境变量名称无效');
-    // Node's dotenv format has no escaping for a value containing all quote delimiters.
-    const quoted = ['"', "'", String.fromCharCode(96)].find(quote => !value.includes(quote));
-    if (!quoted || /[\r\n\u0000]/.test(value)) throw Error('凭据必须为可存储的单行值');
-    return key + '=' + quoted + value + quoted;
-  }).join('\n') + '\n';
+export async function secretFile(store: Store, values: Record<string, string>) {
+  const path = join(store.private, 'vault.key');
+  const key = await readFile(path).catch(async error => {
+    if (error.code !== 'ENOENT') throw error;
+    const next = randomBytes(32);
+    await writeFile(path, next, { mode: 0o600, flag: 'wx' });
+    return next;
+  });
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, nonce);
+  const body = Buffer.concat([cipher.update(JSON.stringify(values), 'utf8'), cipher.final()]);
+  return '# smm-encrypted-v1\n' + Buffer.concat([nonce, cipher.getAuthTag(), body]).toString('base64') + '\n';
 }
 
 function redact(config: Definition, name: string, values: Record<string, string>): Definition {
   const hide = (field: string, value: string) => {
-    if (!value || /^\$\{[A-Za-z_]\w*\}$/.test(value) || /^Bearer \$\{[A-Za-z_]\w*\}$/i.test(value)) return value;
+    if (!value || /^(?:(?:Bearer|Basic) )?\$\{[A-Za-z_]\w*\}$/i.test(value)) return value;
     const key = 'SMM_' + (name + '_' + field).replace(/\W/g, '_').toUpperCase() + '_' + digest(value).slice(0, 8).toUpperCase();
     values[key] = value;
     return '$' + '{' + key + '}';
@@ -240,7 +252,7 @@ export async function scan(store: Store) {
     state.skills = [...skills.values()];
     state.mcps = [...mcps.values()];
     if (!await notes(store.settings)) changes.push(await store.change(store.settings, file(json(defaults))));
-    if (digest(values) !== oldVault) changes.push(await store.change(store.secrets, file(secretFile(values))));
+    if (digest(values) !== oldVault) changes.push(await store.change(store.secrets, file(await secretFile(store, values))));
     const snapshot = await store.commit('扫描与收编', [...changes, ...await store.registryChanges(state)]);
     return { skills: state.skills.length, mcps: state.mcps.length, warnings, snapshot };
   });
@@ -436,13 +448,12 @@ export async function profile(store: Store, name: string, save = false) {
   });
 }
 
-export async function installMcp(store: Store, state: State, name: string, config: unknown) {
+export function installMcp(state: State, name: string, config: unknown, values: Record<string, string>, metadata: { name?: string; source?: string; summary?: string } = {}) {
   id.parse(name);
-  if (state.mcps.some(item => item.id === name)) throw Error('MCP 已存在：' + name);
-  const values = { ...await vault(store) };
+  if (state.mcps.some(item => item.id.toLowerCase() === name.toLowerCase())) throw Error('MCP 已存在：' + name);
   const normalized = definition.parse(config);
-  state.mcps.push(mcp.parse({ id: name, name, definition: redact(normalized, name, values) }));
-  return store.change(store.secrets, file(secretFile(values)));
+  state.mcps.push(mcp.parse({ id: name, ...newAssetMetadata(metadata.summary), name: metadata.name ?? name,
+    source: metadata.source, definition: redact(normalized, name, values) }));
 }
 
 export async function updateSecret(store: Store, key: string, value: string) {
@@ -450,7 +461,7 @@ export async function updateSecret(store: Store, key: string, value: string) {
     const values = await vault(store);
     const safe = z.string().regex(/^[A-Za-z_]\w*$/).parse(key);
     const next = Object.fromEntries([...Object.entries(values), [safe, value]]);
-    return store.commit('更新凭据 ' + safe, [await store.change(store.secrets, file(secretFile(next)))]);
+    return store.commit('更新凭据 ' + safe, [await store.change(store.secrets, file(await secretFile(store, next)))]);
   });
 }
 

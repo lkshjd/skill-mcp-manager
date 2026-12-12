@@ -1,3 +1,5 @@
+import { api, streamApi } from './api';
+import { DiscoveryPanel } from './discovery';
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
@@ -42,6 +44,7 @@ type Asset = {
   description: string;
   summary?: string;
   category?: string;
+  addedAt?: string;
   tags?: string[];
   enabled: string[];
   health?: { status: 'healthy' | 'failed'; tools?: string[]; error?: string };
@@ -79,25 +82,9 @@ type Preview =
   | { kind: 'skill'; url: string; commit: string; skills: { directory: string; name: string; description: string }[] }
   | { kind: 'mcp'; entries: { name: string; config: unknown }[] };
 
-async function api<T = any>(name: string, body?: unknown): Promise<T> {
-  const response = await fetch(
-    '/api/' + name,
-    body === undefined
-      ? undefined
-      : {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        },
-  );
-  const result = await response.json();
-  if (!response.ok) throw Error(result.error ?? '请求失败');
-  return result;
-}
-
 const shortcuts = [
   { label: '一键分类整理', prompt: '将所有未分类或英文分类的资产按用途统一归类为简洁的简体中文分类（2-6字），并补充中文标签和中文一句话摘要' },
-  { label: '重复与僵尸清理', prompt: '排查功能重复、冲突或长期失效的 Skill 和 MCP，用中文说明原因并给出清理建议' },
+  { label: '同类干扰与冗余排查', prompt: '分别在 Skill 内部和 MCP 内部排查触发重叠、功能雷同、指令冲突或没必要同时存在的冗余项（Skill 与 MCP 之间互补不互相判重），对比保留最优项并给出停用或卸载提案' },
   { label: '配置体检修复', prompt: '检查异常或配置有误的 MCP，结合报错信息用中文说明问题并给出修复提案' },
 ];
 
@@ -365,6 +352,8 @@ function App() {
 
   const [scope, setScope] = useState<'all' | 'skill' | 'mcp'>('all');
   const [category, setCategory] = useState('');
+  const [importTab, setImportTab] = useState<'discover' | 'paste'>('discover');
+  const [classification, setClassification] = useState<{ kind: 'skill' | 'mcp'; id: string; category: string }[]>();
   const [filter, setFilter] = useState('');
   const [panel, setPanel] = useState<'assistant' | 'ai' | 'import' | 'history' | 'vault' | 'check'>();
   const [busy, setBusy] = useState('');
@@ -423,12 +412,13 @@ function App() {
         target.blur();
         return;
       }
-      if (pending) setPending(undefined);
+      if (classification) setClassification(undefined);
+      else if (pending) setPending(undefined);
       else setPanel(undefined);
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [pending, modelMenuOpen]);
+  }, [pending, modelMenuOpen, classification]);
 
   useEffect(() => {
     if (!modelMenuOpen) return;
@@ -482,33 +472,13 @@ function App() {
     await work(
       'AI 助理正在分析资产',
       async () => {
-        const response = await fetch('/api/assistant', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ prompt: text, threadId: thread, locale: document.documentElement.lang || 'zh-CN' }),
-        });
-        if (!response.ok || !response.body) throw Error('助理暂时无法启动');
-        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-        let remaining = '';
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          remaining += value.replace(/\r\n/g, '\n');
-          const frames = remaining.split('\n\n');
-          remaining = frames.pop() ?? '';
-          for (const frame of frames) {
-            const event = frame.match(/^event: (.+)$/m)?.[1];
-            const raw = frame.match(/^data: (.*)$/m)?.[1];
-            if (!raw) continue;
-            const output = JSON.parse(raw);
-            if (event === 'trace') setTrace(items => [...items.slice(-99), output]);
-            if (event === 'failure') throw Error(output);
-            if (event === 'result') {
-              setThread(output.threadId);
-              setProposals(await api('proposals'));
-            }
+        await streamApi('assistant', { prompt: text, threadId: thread, locale: document.documentElement.lang || 'zh-CN' }, async (event, output) => {
+          if (event === 'trace') setTrace(items => [...items.slice(-99), output]);
+          if (event === 'result') {
+            setThread(output.threadId);
+            setProposals(await api('proposals'));
           }
-        }
+        });
       },
       '分析已完成，请审阅提案',
     );
@@ -518,7 +488,34 @@ function App() {
     ...(data?.skills ?? []).map(item => ({ ...item, kind: 'skill' as const })),
     ...(data?.mcps ?? []).map(item => ({ ...item, kind: 'mcp' as const })),
   ];
-  const categories = [...new Set(items.map(item => item.category || '未分类'))].sort();
+  const inboxCount = items.filter(item => item.category === '新添加').length;
+  const categories = [...new Set(items.map(item => item.category || '未分类'))].filter(name => name !== '新添加').sort();
+  useEffect(() => {
+    if (category === '新添加' && data && !inboxCount) setCategory('');
+  }, [category, data, inboxCount]);
+  async function showInbox() {
+    await reload();
+    setCategory('新添加');
+    setScope('all');
+    setFilter('');
+    setPanel(undefined);
+  }
+  function suggestCategories() {
+    void work('正在整理新添加资产', async () => {
+      await streamApi('inbox/classify', {}, (event, result) => {
+        if (event !== 'result') return;
+        if (!result.length) throw Error('没有生成分类建议');
+        setClassification(result);
+      });
+    });
+  }
+  function applyClassification() {
+    void work('归入正式分类', async () => {
+      await api('inbox/category', classification);
+      setClassification(undefined);
+      await reload();
+    }, '已归入正式分类');
+  }
   const failedCount = items.filter(item => item.health?.status === 'failed').length;
   const filtered = items.filter(
     item =>
@@ -787,6 +784,11 @@ function App() {
               </span>
               <span className="nav-count">{items.length}</span>
             </button>
+            {inboxCount > 0 && (
+              <button className={'nav inbox-nav' + (category === '新添加' ? ' active' : '')} onClick={() => { setCategory('新添加'); setScope('all'); setFilter(''); }}>
+                <span className="nav-left"><Sparkles size={14} /> 新添加</span><span className="nav-count">{inboxCount}</span>
+              </button>
+            )}
             {categories.map(name => {
               const count = items.filter(item => name === (item.category || '未分类')).length;
               return (
@@ -860,6 +862,7 @@ function App() {
               disabled={locked}
               onClick={() => {
                 setInput(undefined);
+                setImportTab('discover');
                 setPanel('import');
               }}
             >
@@ -869,6 +872,10 @@ function App() {
           </div>
         </div>
 
+        {category === '新添加' && <div className="inbox-banner">
+          <span>勾选下方开关分发给对应 Agent，配置完成后可移出「新添加」。</span>
+          <button disabled={locked} onClick={suggestCategories}><Sparkles size={14} /> 一键归入正式分类</button>
+        </div>}
         <div className="matrix">
           <div className="toolbar">
             <div className="tabs" role="group" aria-label="资产类型">
@@ -1001,6 +1008,8 @@ function App() {
                         </td>
                       ))}
                       <td>
+                        {item.category === '新添加' && <button type="button" disabled={locked} title="归入正式分类" aria-label={`设置 ${item.name} 的分类`}
+                          onClick={() => setClassification([{ kind: item.kind, id: item.id, category: '' }])}><Folder size={14} /></button>}
                         <button
                           type="button"
                           className="row-delete"
@@ -1068,6 +1077,7 @@ function App() {
                     disabled={locked}
                     onClick={() => {
                       setInput(undefined);
+                      setImportTab('discover');
                       setPanel('import');
                     }}
                   >
@@ -1648,6 +1658,15 @@ function App() {
               )}
 
               {panel === 'import' && (
+                <div className="tabs import-tabs" role="group" aria-label="导入方式">
+                  <button aria-pressed={importTab === 'discover'} disabled={locked} onClick={() => setImportTab('discover')}><Sparkles size={14} /> AI 发现与安装</button>
+                  <button aria-pressed={importTab === 'paste'} disabled={locked} onClick={() => setImportTab('paste')}><Upload size={14} /> 粘贴导入</button>
+                </div>
+              )}
+              {panel === 'import' && importTab === 'discover' && (
+                <DiscoveryPanel locked={locked} work={work} onInstalled={showInbox} notify={setMessage} />
+              )}
+              {panel === 'import' && importTab === 'paste' && (
                 <>
                   <form
                     onSubmit={e => {
@@ -1712,8 +1731,7 @@ function App() {
                                 await api('import', body);
                                 setInput(undefined);
                                 setPasted('');
-                                setPanel(undefined);
-                                await reload();
+                                await showInbox();
                               },
                               '资产已入库',
                             );
@@ -1729,7 +1747,10 @@ function App() {
                               ))}
                             </select>
                           </label>
-                          {input.kind === 'skill' && <p>{input.skills[selection].description}</p>}
+                          {input.kind === 'skill' ? <>
+                            <p>{input.skills[selection].description}</p>
+                            <pre className="install-config">{input.url}{'\n'}{input.commit}{'\n'}{input.skills[selection].directory || '/'}</pre>
+                          </> : <pre className="install-config">{JSON.stringify(input.entries[selection].config, null, 2)}</pre>}
                           <label>
                             资产 ID
                             <input
@@ -1892,6 +1913,23 @@ function App() {
         </div>
       )}
 
+      {classification && (
+        <div className="overlay confirm">
+          <section className="card classification-review" role="dialog" aria-modal="true" aria-label="归入正式分类">
+            <h2>归入正式分类</h2>
+            <form onSubmit={event => { event.preventDefault(); applyClassification(); }}>
+              {classification.map((entry, index) => <label key={entry.kind + ':' + entry.id}>
+                {items.find(item => item.kind === entry.kind && item.id === entry.id)?.name ?? entry.id}
+                <input required maxLength={80} list="formal-categories" placeholder="输入或选择分类" value={entry.category}
+                  onChange={event => setClassification(classification.map((item, i) => index === i ? { ...item, category: event.target.value } : item))} />
+              </label>)}
+              <datalist id="formal-categories">{categories.map(name => <option key={name} value={name} />)}</datalist>
+              <div className="buttons"><button type="button" disabled={locked} onClick={() => setClassification(undefined)}>取消</button>
+                <button className="primary" disabled={locked}>应用分类</button></div>
+            </form>
+          </section>
+        </div>
+      )}
       {pending && (
         <div
           className="overlay confirm"

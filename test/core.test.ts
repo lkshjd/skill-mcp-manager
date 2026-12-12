@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { importMcp, checkMcp } from '../src/actions.js';
-import { gatewayMode, profile, removeAsset, scan, sync, toggle, updateSecret } from '../src/core.js';
+import { gatewayMode, profile, removeAsset, scan, sync, toggle, updateSecret, vault } from '../src/core.js';
 import { executeAgentTool } from '../src/tools.js';
 import { assistantOutputSchema, decide, prepareAssistant, proposals, runAssistant } from '../src/assistant.js';
 import {
@@ -62,7 +62,8 @@ test('isolated Windows-compatible sync, rollback, conflicts, vault, profiles and
   assert.equal(initial.skills, 1);
   assert.equal(initial.mcps, 1);
   assert.doesNotMatch(await readFile(store.register('mcps'), 'utf8'), /fixture-only-secret/);
-  assert.match(await readFile(store.secrets, 'utf8'), /fixture-only-secret/);
+  assert.doesNotMatch(await readFile(store.secrets, 'utf8'), /fixture-only-secret/);
+  assert.ok(Object.values(await vault(store)).includes('fixture-only-secret'));
 
   const directory = join(home, '.cursor', 'skills', 'demo');
   const addition = await toggle(store, 'skill', 'demo', 'cursor', true);

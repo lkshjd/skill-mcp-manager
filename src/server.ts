@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import { serve } from '@hono/node-server';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { streamSSE } from 'hono/streaming';
 import { spawn } from 'node:child_process';
@@ -8,9 +9,11 @@ import { fileURLToPath } from 'node:url';
 import { extname, join } from 'node:path';
 import { z } from 'zod';
 import { checkMcp, fetchPreview, importMcp, importSkill, parseImport, view } from './actions.js';
-import { fetchProviderModels, probeAiInput, publicAiView, saveAiConfig, saveAiInput, testAiConnection } from './ai.js';
+import { fetchProviderModels, probeAiInput, publicAiView, readAiConfig, saveAiConfig, saveAiInput, testAiConnection } from './ai.js';
 import { decide, proposals, runAssistant } from './assistant.js';
-import { gatewayMode, profile, removeAsset, scan, sync, toggle, updateSecret } from './core.js';
+import { gatewayMode, profile, removeAsset, scan, secretNames, sync, toggle, updateSecret } from './core.js';
+import { catalogQuery, trendingCatalog, type DiscoveryCandidate } from './catalog.js';
+import { assignCategories, categoryAssignment, classifyInbox, discover, installReviewed, prepareInstall, type InstallReview } from './discovery.js';
 import { id } from './schema.js';
 import { Store } from './storage.js';
 
@@ -93,28 +96,80 @@ export async function ui(store: Store, port: number, browser: boolean) {
     const body = z.object({ ids: id.array().max(30), mode: z.enum(['ignore', 'apply', 'low']) }).parse(await c.req.json());
     return c.json(await decide(store, body.ids, body.mode));
   });
+  const tickets = new Map<string, { value: DiscoveryCandidate | InstallReview; expires: number }>();
+  function ticket(value: DiscoveryCandidate | InstallReview) {
+    for (const [key, record] of tickets) if (record.expires <= Date.now()) tickets.delete(key);
+    if (tickets.size >= 300) tickets.delete(tickets.keys().next().value!);
+    const key = randomUUID();
+    tickets.set(key, { value, expires: Date.now() + 30 * 60_000 });
+    return key;
+  }
+  function lookup(key: string) {
+    const record = tickets.get(key);
+    if (!record || record.expires <= Date.now()) throw Error('安装信息已过期，请重新检索');
+    return record.value;
+  }
+  const publish = (candidate: DiscoveryCandidate) => ({ ...candidate, requiredEnv: candidate.kind === 'mcp' ? secretNames(JSON.stringify(candidate.installSpec)) : [], ticket: ticket(candidate) });
+  app.get('/api/trending', async c => {
+    if (!(await readAiConfig(store)).webEnabled) throw Error('请先在 AI 设置中开启联网搜索');
+    const result = await trendingCatalog();
+    return c.json({ ...result, candidates: result.candidates.map(publish) });
+  });
+  app.post('/api/discover/review', async c => {
+    const key = z.guid().parse((await c.req.json()).ticket);
+    const candidate = lookup(key);
+    if ('candidate' in candidate) throw Error('无效的候选凭证');
+    const review = await prepareInstall(store, candidate);
+    return c.json({ ...review, ticket: ticket(review) });
+  });
+  app.post('/api/discover/install', async c => {
+    const { ticket: key, credentials, directory, probe, name } = z.object({ ticket: z.guid(),
+      credentials: z.record(z.string().regex(/^[A-Za-z_]\w*$/), z.string().min(1).max(8000)).default({}),
+      directory: z.string().max(500).optional(), name: id.optional(), probe: z.boolean().default(false),
+    }).parse(await c.req.json());
+    const review = lookup(key);
+    if (!('candidate' in review)) throw Error('请先审阅安装内容');
+    const snapshot = await installReviewed(store, review, credentials, directory, name);
+    tickets.delete(key);
+    const health = probe && review.candidate.kind === 'mcp' ? await checkMcp(store, name ?? review.candidate.id).catch(error => ({ status: 'failed', message: error.message })) : undefined;
+    return c.json({ snapshot, health });
+  });
+  app.post('/api/inbox/category', async c => {
+    const items = categoryAssignment.array().min(1).max(50).parse(await c.req.json());
+    return c.json(await assignCategories(store, items));
+  });
   let running = false;
+  const aiStream = (c: Context, run: (options: { signal: AbortSignal; onEvent: (message: string) => void }, emit: (event: string, data: unknown) => Promise<void>) => Promise<unknown>) => {
+    if (running) return c.json({ error: 'AI 助理正在处理另一个请求' }, 409);
+    running = true;
+    return streamSSE(c, async stream => {
+      const controller = new AbortController();
+      stream.onAbort(() => controller.abort());
+      const emit = async (event: string, data: unknown) => { await stream.writeSSE({ event, data: JSON.stringify(data) }); };
+      try {
+        const result = await run({ signal: controller.signal, onEvent: message => { void emit('trace', message); } }, emit);
+        await emit('result', result);
+      } catch (error) {
+        await emit('failure', (error as Error).message);
+      } finally { running = false; }
+    });
+  };
+  app.post('/api/discover', async c => {
+    const { query, kind } = catalogQuery.parse(await c.req.json());
+    return aiStream(c, async (options, emit) => {
+      const result = await discover(store, query, kind, options);
+      for (const candidate of result.candidates) await emit('candidate', publish(candidate));
+      return { count: result.candidates.length, unavailable: result.unavailable };
+    });
+  });
+  app.post('/api/inbox/classify', c => aiStream(c, options => classifyInbox(store, options)));
   app.post('/api/assistant', async c => {
     const { prompt, threadId, locale } = z.object({
       prompt: z.string().trim().min(1).max(10_000),
       threadId: z.guid().optional(),
       locale: z.string().max(32).optional(),
     }).parse(await c.req.json());
-    if (running) return c.json({ error: 'Codex 助理正在处理另一个请求' }, 409);
-    running = true;
-    return streamSSE(c, async stream => {
-      const controller = new AbortController();
-      stream.onAbort(() => controller.abort());
-      try {
-        const result = await runAssistant(store, prompt, {
-          threadId, locale, signal: controller.signal,
-          onEvent: message => { void stream.writeSSE({ event: 'trace', data: JSON.stringify(message) }); },
-        });
-        await stream.writeSSE({ event: 'result', data: JSON.stringify(result) });
-      } catch (error) {
-        await stream.writeSSE({ event: 'failure', data: JSON.stringify((error as Error).message) });
-      } finally { running = false; }
-    });
+    return aiStream(c, options => runAssistant(store, prompt, { ...options, threadId, locale }));
   });
   app.get('/', async c => c.html(await readFile(join(root, 'index.html'), 'utf8')));
   app.get('/assets/:asset', async c => {

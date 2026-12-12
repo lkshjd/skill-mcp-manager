@@ -3,6 +3,8 @@ import { lstat, readdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
+import { runWebSearch, stripHtml } from './public-search.js';
+import { catalogQuery, searchCatalog } from './catalog.js';
 import { checkMcp, fetchPreview, forModel, probe } from './actions.js';
 import { render, vault } from './core.js';
 import { definition, id } from './schema.js';
@@ -14,6 +16,7 @@ export type AgentToolName =
   | 'read_skill'
   | 'check_path'
   | 'probe_mcp'
+  | 'search_catalog'
   | 'web_search'
   | 'fetch_url'
   | 'preview_github_skill';
@@ -48,7 +51,7 @@ export function getAgentToolSpecs(webEnabled: boolean): AgentToolSpec[] {
     },
     {
       name: 'probe_mcp',
-      description: '对已有 MCP（传 name）或拟修复的新配置（传 config）执行真实 MCP 握手探测，返回可用工具列表或脱敏报错',
+      description: '探测已启用的 MCP 或拟修复的远程 MCP，返回工具列表或脱敏报错。尚未启用的本地命令由用户在界面确认后探测。',
       parameters: {
         type: 'object',
         properties: {
@@ -62,6 +65,11 @@ export function getAgentToolSpecs(webEnabled: boolean): AgentToolSpec[] {
   if (!webEnabled) return localTools;
   return [
     ...localTools,
+    {
+      name: 'search_catalog',
+      description: '聚合公开 Skill 榜单、GitHub、MCP Registry 与 npm，返回候选及来源。',
+      parameters: { type: 'object', properties: { query: { type: 'string' }, kind: { type: 'string', enum: ['all', 'skill', 'mcp'] } }, required: ['query'], additionalProperties: false },
+    },
     {
       name: 'web_search',
       description: '联网搜索未知 MCP、Skill、报错原因或官方文档（返回精简标题、链接与摘要）',
@@ -104,20 +112,6 @@ function isPrivateHost(hostname: string) {
   return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
 }
 
-function stripHtml(html: string) {
-  return html
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 async function runCheckPath(rawTarget: string): Promise<string> {
   const input = rawTarget.trim();
@@ -146,58 +140,6 @@ async function runCheckPath(rawTarget: string): Promise<string> {
   }
 }
 
-async function runWebSearch(query: string, signal: AbortSignal): Promise<string> {
-  const q = query.trim();
-  if (!q) return JSON.stringify({ results: [] });
-  const results: { title: string; url: string; snippet: string }[] = [];
-
-  // 1. DuckDuckGo HTML search (no API key required)
-  try {
-    const res = await fetch('https://html.duckduckgo.com/html/?q=' + encodeURIComponent(q), {
-      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SkillMcpManager/0.2)' },
-      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
-    });
-    if (res.ok) {
-      const html = await res.text();
-      const blocks = html.matchAll(/<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?(?:<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/a>|<div[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/div>)?/gi);
-      for (const m of blocks) {
-        let href = m[1];
-        const uddg = href.match(/[?&]uddg=([^&]+)/);
-        if (uddg?.[1]) {
-          try { href = decodeURIComponent(uddg[1]); } catch { /* keep */ }
-        }
-        const title = stripHtml(m[2] ?? '').slice(0, 140);
-        const snippet = stripHtml(m[3] ?? m[4] ?? '').slice(0, 260);
-        if (title && /^https?:\/\//i.test(href)) {
-          results.push({ title, url: href, snippet });
-        }
-        if (results.length >= 6) break;
-      }
-    }
-  } catch { /* fallback to GitHub search */ }
-
-  // 2. GitHub repositories search fallback/supplement (great for MCP & Skill lookups)
-  if (results.length < 3) {
-    try {
-      const gh = await fetch('https://api.github.com/search/repositories?per_page=5&q=' + encodeURIComponent(q), {
-        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'skill-mcp-manager' },
-        signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
-      });
-      if (gh.ok) {
-        const data = await gh.json() as { items?: { full_name: string; html_url: string; description?: string; stargazers_count?: number }[] };
-        for (const repo of data.items ?? []) {
-          results.push({
-            title: `${repo.full_name} (★${repo.stargazers_count ?? 0})`,
-            url: repo.html_url,
-            snippet: (repo.description ?? '').slice(0, 240),
-          });
-        }
-      }
-    } catch { /* ignore */ }
-  }
-
-  return JSON.stringify({ query: q, results: results.slice(0, 8) });
-}
 
 async function runFetchUrl(rawUrl: string, signal: AbortSignal): Promise<string> {
   const parsed = URL.parse(rawUrl.trim());
@@ -242,16 +184,26 @@ export async function executeAgentTool(name: string, args: Record<string, unknow
       case 'probe_mcp': {
         if (typeof args.name === 'string' && args.name.trim()) {
           const cleanName = args.name.replace(/^mcp:/, '').trim();
+          const record = (await ctx.store.state()).mcps.find(item => item.id === cleanName);
+          if (record?.definition.transport === 'stdio' && !record.enabled.length) {
+            return JSON.stringify({ error: '请在资产矩阵中确认探测此本地 MCP' });
+          }
           const res = await checkMcp(ctx.store, cleanName);
           return forModel(JSON.stringify(res), ctx.secrets);
         }
         if (args.config && typeof args.config === 'object') {
           const parsedDef = definition.parse(args.config);
+          if (parsedDef.transport === 'stdio') return JSON.stringify({ error: '本地 MCP 命令须先审核并在资产矩阵中确认探测' });
           const compiled = render(parsedDef, await vault(ctx.store));
           const tools = await probe(compiled);
           return JSON.stringify({ status: 'healthy', tools });
         }
         return JSON.stringify({ error: '请提供已有 MCP 的 name，或拟测试的 config 对象' });
+      }
+      case 'search_catalog': {
+        if (!ctx.webEnabled) return JSON.stringify({ error: '当前已在 AI 设置中关闭联网搜索' });
+        const { query, kind } = catalogQuery.parse(args);
+        return forModel(JSON.stringify(await searchCatalog(query, kind, ctx.signal)), ctx.secrets);
       }
       case 'web_search': {
         if (!ctx.webEnabled) return JSON.stringify({ error: '当前已在 AI 设置中关闭联网搜索' });

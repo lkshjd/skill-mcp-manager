@@ -232,7 +232,7 @@ export async function saveAiConfig(store: Store, input: z.infer<typeof saveAiInp
     const nextConfig: AiConfig = { active: parsed.active, webEnabled: parsed.webEnabled, providers: parsed.providers };
     const changes = [
       await store.change(store.aiSettings, file(json(nextConfig))),
-      await store.change(store.secrets, file(secretFile(values))),
+      await store.change(store.secrets, file(await secretFile(store, values))),
     ];
     await store.commit('更新 AI 助理配置', changes);
     return publicAiView(store);
@@ -664,6 +664,8 @@ export async function runHttpProtocolAssistant(params: {
   webEnabled: boolean;
   previews: ToolContext['previews'];
   systemPrompt: string;
+  contract?: string;
+  allowedTools?: string[];
   userPrompt: string;
   secrets: string[];
   threadId?: string;
@@ -679,13 +681,14 @@ export async function runHttpProtocolAssistant(params: {
   }
   const allSecrets = apiKey ? [...secrets, apiKey] : secrets;
   const session = await loadThreadHistory(store, params.threadId);
-  const fullSystem = systemPrompt + '\n\n' + jsonContractPrompt;
+  const fullSystem = systemPrompt + '\n\n' + (params.contract ?? jsonContractPrompt);
   const timeout = AbortSignal.timeout(180_000);
   const combinedSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const toolSpecs = getAgentToolSpecs(webEnabled);
+  const toolSpecs = getAgentToolSpecs(webEnabled).filter(tool => !params.allowedTools || params.allowedTools.includes(tool.name));
   const toolCtx: ToolContext = { store, webEnabled, secrets: allSecrets, previews, signal: combinedSignal };
 
   const runTool = async (name: string, rawArgs: unknown) => {
+    if (!toolSpecs.some(tool => tool.name === name)) return JSON.stringify({ error: '此任务未启用该工具' });
     let args: Record<string, unknown> = {};
     if (typeof rawArgs === 'string') {
       try { args = JSON.parse(rawArgs || '{}'); } catch { args = {}; }
@@ -721,7 +724,7 @@ export async function runHttpProtocolAssistant(params: {
       let turn: OpenAiChatTurn;
       const effortField = /gpt-?(?:3\.5|4o|4\.1|4-turbo)/i.test(model) ? {} : { reasoning_effort: 'medium' };
       try {
-        turn = await callOpenAiChat(chat, apiKey, { model, messages, tools, ...effortField }, combinedSignal, protocol === 'azure-openai');
+        turn = await callOpenAiChat(chat, apiKey, { model, messages, ...(tools.length ? { tools } : {}), ...effortField }, combinedSignal, protocol === 'azure-openai');
       } catch (err) {
         if (step === 0 && /tool|function/i.test((err as Error).message)) {
           turn = await callOpenAiChat(chat, apiKey, { model, messages, ...effortField }, combinedSignal, protocol === 'azure-openai');
@@ -764,7 +767,7 @@ export async function runHttpProtocolAssistant(params: {
         model,
         instructions: fullSystem,
         input: inputItems,
-        tools,
+        ...(toolSpecs.length ? { tools } : {}),
         reasoning: { effort: 'medium' },
       }, combinedSignal).catch(err => {
         throw Error(forModel((err as Error).message, allSecrets));
@@ -812,7 +815,7 @@ export async function runHttpProtocolAssistant(params: {
       const data = await callGemini(generate, apiKey, {
         systemInstruction: { parts: [{ text: fullSystem }] },
         contents,
-        tools,
+        ...(toolSpecs.length ? { tools } : {}),
         ...(geminiThinking ? { generationConfig: geminiThinking } : {}),
       }, combinedSignal).catch(err => {
         throw Error(forModel((err as Error).message, allSecrets));
@@ -866,7 +869,7 @@ export async function runHttpProtocolAssistant(params: {
       max_tokens: profile.anthropicMaxTokens,
       system: fullSystem,
       messages,
-      tools,
+      ...(toolSpecs.length ? { tools } : {}),
       ...claudeThinking,
     }, combinedSignal).catch(async err => {
       if (profile.anthropicMaxTokens > 8_192 && /max_tokens/i.test((err as Error).message)) {
@@ -875,7 +878,7 @@ export async function runHttpProtocolAssistant(params: {
           max_tokens: 8_192,
           system: fullSystem,
           messages,
-          tools,
+          ...(toolSpecs.length ? { tools } : {}),
         }, combinedSignal);
       }
       throw Error(forModel((err as Error).message, allSecrets));
