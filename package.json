@@ -1,0 +1,46 @@
+{
+  "name": "skill-mcp-manager",
+  "version": "0.2.0",
+  "description": "One-click multi-agent Skill & MCP Studio with built-in AI Assistant (Codex SDK, OpenAI, Claude, Gemini, Azure), lossless JSONC/TOML sync, 1MCP gateway, and Time-Machine rollback.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "bin": {
+    "smm": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc && vite build",
+    "smm": "tsx src/cli.ts",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "@modelcontextprotocol/sdk": "^1.32",
+    "@openai/codex-sdk": "0.177.3",
+    "commander": "^14",
+    "gray-matter": "^4",
+    "hono": "^4",
+    "jsonc-parser": "^3",
+    "lucide-react": "^1.91.0",
+    "proper-lockfile": "^4",
+    "react": "^19",
+    "react-dom": "^19",
+    "simple-git": "^4.3.0",
+    "smol-toml": "^1",
+    "toml-eslint-parser": "^0.10.1",
+    "write-file-atomic": "^7",
+    "zod": "^4"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "@types/proper-lockfile": "^4",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "tsx": "^4",
+    "typescript": "^5.9",
+    "vite": "^7"
+  }
+}
