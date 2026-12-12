@@ -5,11 +5,12 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
-import { importMcp, checkMcp } from '../src/actions.js';
+import { importMcp, checkMcp, view } from '../src/actions.js';
 import { gatewayMode, profile, removeAsset, scan, sync, toggle, updateSecret, vault } from '../src/core.js';
 import { executeAgentTool } from '../src/tools.js';
-import { assistantOutputSchema, decide, prepareAssistant, proposals, runAssistant } from '../src/assistant.js';
+import { assistantOutputSchema, decide, prepareAssistant, prepareRepairs, proposals, runAssistant } from '../src/assistant.js';
 import {
+  clearAiKey,
   fetchProviderModels,
   publicAiView,
   resolveAnthropicEndpoints,
@@ -23,10 +24,24 @@ import {
 } from '../src/ai.js';
 import { patchConfig } from '../src/adapters.js';
 import { Store } from '../src/storage.js';
+import { repairMessage, requestError } from '../web/api.js';
 
 async function put(path: string, contents: string) {
   await mkdir(dirname(path), { recursive: true });
   await writeFile(path, contents);
+}
+
+async function createProbe(home: string) {
+  const example = join(home, 'probe.mjs');
+  const sdk = new URL('../node_modules/@modelcontextprotocol/sdk/dist/esm/', import.meta.url);
+  await put(example, [
+    'import { McpServer } from ' + JSON.stringify(new URL('server/mcp.js', sdk).href),
+    'import { StdioServerTransport } from ' + JSON.stringify(new URL('server/stdio.js', sdk).href),
+    'const server = new McpServer({name:"fixture", version:"1"});',
+    'server.registerTool("ping", {description:"ping"}, async () => ({content:[{type:"text",text:"pong"}]}));',
+    'await server.connect(new StdioServerTransport());',
+  ].join('\n'));
+  return example;
 }
 
 test('JSONC and TOML patches preserve comments and unrelated config', () => {
@@ -102,15 +117,7 @@ test('isolated Windows-compatible sync, rollback, conflicts, vault, profiles and
   assert.match(await readFile(cursor, 'utf8'), /other-command/);
   await put(cursor, before);
 
-  const example = join(home, 'probe.mjs');
-  const sdk = new URL('../node_modules/@modelcontextprotocol/sdk/dist/esm/', import.meta.url);
-  await put(example, [
-    'import { McpServer } from ' + JSON.stringify(new URL('server/mcp.js', sdk).href),
-    'import { StdioServerTransport } from ' + JSON.stringify(new URL('server/stdio.js', sdk).href),
-    'const server = new McpServer({name:"fixture", version:"1"});',
-    'server.registerTool("ping", {description:"ping"}, async () => ({content:[{type:"text",text:"pong"}]}));',
-    'await server.connect(new StdioServerTransport());',
-  ].join('\n'));
+  const example = await createProbe(home);
   await importMcp(store, 'handshake', { transport: 'stdio', command: process.execPath, args: [example] });
   const probed = await checkMcp(store, 'handshake');
   assert.equal(probed.status, 'healthy', probed.message);
@@ -537,4 +544,327 @@ test('agent tools check_path and executable proposals (batch fix_config + remove
 
   await store.rollback(removed.snapshot!);
   assert.equal((await store.state()).mcps.length, 2);
+});
+
+async function writeServers(store: Store, servers: Record<string, unknown>) {
+  await put(join(store.home, '.cursor', 'mcp.json'), JSON.stringify({ mcpServers: servers }));
+}
+
+test('scan reconciles external enablement, single-owner edits and deletions without deleting the library', async t => {
+  const store = await isolated(t);
+  const dir = join(store.home, '.cursor', 'skills', 'demo');
+  await put(join(dir, 'SKILL.md'), '# original');
+  await writeServers(store, { demo: { command: 'old' } });
+  await scan(store);
+  await writeServers(store, { demo: { command: 'new', enabled: false, custom: 123 } });
+  await put(join(dir, 'SKILL.md'), '# different');
+  const result = await scan(store);
+  assert.match(result.warnings.join(' '), /Skill.*冲突/);
+  const server = (await store.state()).mcps[0];
+  assert.deepEqual(server.enabled, []);
+  assert.equal(server.definition.transport === 'stdio' && server.definition.command, 'new');
+  await assert.rejects(toggle(store, 'skill', 'demo', 'cursor', false), /冲突/);
+  await rm(dir, { recursive: true });
+  await scan(store);
+  assert.deepEqual((await store.state()).skills[0].enabled, []);
+  assert.equal(await readFile(join(store.skills, 'demo', 'SKILL.md'), 'utf8'), '# original');
+  await sync(store);
+  const cursor = join(store.home, '.cursor', 'mcp.json');
+  assert.equal(JSON.parse(await readFile(cursor, 'utf8')).mcpServers.demo.custom, 123);
+  await toggle(store, 'mcp', 'demo', 'cursor', true);
+  const enabled = JSON.parse(await readFile(cursor, 'utf8')).mcpServers.demo;
+  assert.notEqual(enabled.enabled, false);
+  assert.equal(enabled.custom, 123);
+  await writeServers(store, {});
+  await scan(store);
+  assert.deepEqual((await store.state()).mcps[0].enabled, []);
+  assert.deepEqual((await sync(store, true)).changes, []);
+});
+
+test('scan never acknowledges divergent client definitions or imports their credentials', async t => {
+  const store = await isolated(t);
+  await writeServers(store, { shared: { command: 'old' } });
+  await scan(store);
+  await toggle(store, 'mcp', 'shared', 'codex', true);
+  await writeServers(store, { shared: { command: 'new', env: { TOKEN: 'external' } } });
+  assert.match((await scan(store)).warnings.join(' '), /冲突/);
+  assert.deepEqual(Object.keys(await vault(store)), []);
+  await assert.rejects(sync(store), /冲突/);
+  await writeServers(store, { shared: { command: 'old', enabled: false } });
+  await scan(store);
+  assert.deepEqual((await store.state()).mcps[0].enabled, ['codex']);
+});
+
+test('list and check are read only; migration does not opt in clients or overwrite a different Skill', async t => {
+  const store = await isolated(t);
+  const legacy = join(store.sharedSkills, 'demo', 'SKILL.md');
+  const ag = join(store.home, '.gemini', 'config', 'skills', 'demo', 'SKILL.md');
+  await put(legacy, '# old');
+  await put(store.register('skills'), JSON.stringify([{ id: 'demo', name: 'demo', enabled: [] }]));
+  await view(store);
+  const preview = await sync(store, true);
+  assert.equal((await store.history()).length, 0);
+  assert.equal(await readFile(legacy, 'utf8'), '# old');
+  assert.ok(preview.changes.some(change => change.path === join(store.skills, 'demo')));
+  const migrated = await sync(store);
+  assert.deepEqual((await store.state()).skills[0].enabled, []);
+  await assert.rejects(lstat(ag), { code: 'ENOENT' });
+  await store.rollback(migrated.snapshot!);
+  await put(ag, '# unrelated');
+  await scan(store);
+  assert.equal(await readFile(ag, 'utf8'), '# unrelated');
+  assert.deepEqual((await store.state()).skills[0].enabled, []);
+});
+
+test('a single AI removal proposal removes multiple servers in one transaction and can be undone', async t => {
+  const store = await isolated(t);
+  await writeServers(store, { one: { command: 'first' }, two: { command: 'second' }, keep: { command: 'third' } });
+  await scan(store);
+  await profile(store, 'work', true);
+  const targets = ['mcp:one', 'mcp:two'];
+  await put(join(store.workspace, 'proposals.jsonl'), JSON.stringify({ id: 'remove', action: 'remove_asset', riskLevel: 'high',
+    headline: 'remove', recommendedAction: 'remove', targets, patch: { targets } }) + '\n');
+  const result = await decide(store, ['remove'], 'apply');
+  const servers = async () => Object.keys(JSON.parse(await readFile(join(store.home, '.cursor', 'mcp.json'), 'utf8')).mcpServers);
+  assert.deepEqual(await servers(), ['keep']);
+  assert.deepEqual(Object.keys((await store.state()).profiles[0].matrix), ['mcp:keep']);
+  await store.rollback(result.snapshot!);
+  assert.deepEqual(await servers(), ['one', 'two', 'keep']);
+  assert.equal((await proposals(store)).length, 1);
+});
+
+test('gateway conflicts stop MCP writes but do not block unrelated Skill operations', async t => {
+  const store = await isolated(t);
+  await put(join(store.skills, 'demo', 'SKILL.md'), '# Demo');
+  await writeServers(store, { demo: { command: 'node' } });
+  await scan(store);
+  await gatewayMode(store, 3050);
+  const manual = '{"mcpServers":{"manual":{"command":"example"}}}';
+  await put(store.gatewayConfig, manual);
+  await assert.rejects(toggle(store, 'mcp', 'demo', 'cursor', false), /网关后端配置冲突/);
+  await toggle(store, 'skill', 'demo', 'cursor', true);
+  assert.equal(await readFile(store.gatewayConfig, 'utf8'), manual);
+  assert.deepEqual((await store.state()).mcps[0].enabled, ['cursor']);
+});
+
+test('scan failures do not clear ownership and Git worktrees cannot be silently replaced', async t => {
+  const store = await isolated(t);
+  const dir = join(store.home, '.cursor', 'skills', 'demo');
+  await put(join(dir, 'SKILL.md'), '# Demo');
+  await writeServers(store, { demo: { command: 'node' } });
+  await scan(store);
+  const state = await store.state();
+  await put(join(dir, '.git', 'HEAD'), 'ref: refs/heads/work');
+  await put(join(store.home, '.cursor', 'mcp.json'), '{bad');
+  const result = await scan(store);
+  assert.match(result.warnings.join(' '), /\.git/);
+  assert.match(result.warnings.join(' '), /JSONC/);
+  assert.deepEqual(await store.state(), state);
+  await assert.rejects(toggle(store, 'skill', 'demo', 'cursor', false), /\.git/);
+  assert.equal(await readFile(join(dir, '.git', 'HEAD'), 'utf8'), 'ref: refs/heads/work');
+});
+
+test('credential updates invalidate stale health, preserve client options and roll back together', async t => {
+  const store = await isolated(t);
+  await writeServers(store, { demo: { command: 'node', env: { KEY: '${SMM_TEST_CREDENTIAL}' }, timeout: 200 } });
+  await scan(store);
+  const failed = await checkMcp(store, 'demo');
+  assert.equal(failed.status, 'failed');
+  const saved = await updateSecret(store, 'SMM_TEST_CREDENTIAL', 'new-test-value');
+  assert.equal((await store.state()).mcps[0].health, undefined);
+  await writeServers(store, { demo: { command: 'node', env: { KEY: 'new-test-value' }, timeout: 200 } });
+  await scan(store);
+  const definition = (await store.state()).mcps[0].definition;
+  assert.equal(definition.transport === 'stdio' && definition.env.KEY, '${SMM_TEST_CREDENTIAL}');
+  await updateSecret(store, 'SMM_TEST_CREDENTIAL', 'rotated-test-value');
+  await sync(store);
+  const config = JSON.parse(await readFile(join(store.home, '.cursor', 'mcp.json'), 'utf8'));
+  assert.equal(config.mcpServers.demo.timeout, 200);
+  assert.equal(config.mcpServers.demo.env.KEY, 'rotated-test-value');
+  await store.rollback(saved!);
+  assert.equal((await store.state()).mcps[0].health?.status, 'failed');
+  assert.equal((await vault(store)).SMM_TEST_CREDENTIAL, undefined);
+});
+
+test('AI respects offline preview and explicit approval boundaries; clearing a key does not switch providers', async t => {
+  const store = await isolated(t);
+  const settings = await publicAiView(store);
+  assert.equal((await testAiConnection(store, { protocol: 'codex', baseUrl: '', model: '' })).configOnly, true);
+  await saveAiConfig(store, { ...settings, active: 'openai', webEnabled: false, apiKey: 'fixture-key' });
+  const offline = await prepareAssistant(store, 'https://github.com/example/test', async () => { throw Error('unexpected preview'); });
+  assert.deepEqual(offline.previews, []);
+  const url = 'https://other.invalid/v1';
+  await assert.rejects(fetchProviderModels(store, { protocol: 'openai', baseUrl: url, model: '' }), /重新输入/);
+  await assert.rejects(saveAiConfig(store, { ...settings, providers: { ...settings.providers, openai: { baseUrl: url, model: 'demo' } } }), /重新输入/);
+  const output = await executeAgentTool('probe_mcp', { config: { transport: 'http', url, headers: { Authorization: '${SMM_AI_KEY_OPENAI}' } } }, {
+    store, webEnabled: true, previews: [], secrets: [], signal: AbortSignal.timeout(2000),
+  });
+  assert.match(JSON.parse(output).error, /手动探测/);
+  await saveAiConfig(store, { ...settings, active: 'anthropic', webEnabled: false, apiKey: 'other-key' });
+  const cleared = await clearAiKey(store, 'openai');
+  assert.equal(cleared.hasKey.openai, false);
+  assert.equal(cleared.hasKey.anthropic, true);
+  assert.equal(cleared.active, 'anthropic');
+  assert.equal(cleared.webEnabled, false);
+});
+
+test('repair scopes the model to selected warnings, verifies before writing and only closes the repaired issue', async t => {
+  const store = await isolated(t);
+  const cursor = join(store.home, '.cursor', 'mcp.json');
+  await put(cursor, '{"mcpServers":{"one":{"command":"old"},"two":{"command":"old"},"unselected":{"command":"untouched"}}}');
+  await scan(store);
+  const example = await createProbe(store.home);
+  const warning = (id: string, name: string) => ({ id, headline: '修复 ' + name, action: 'risk_warning', riskLevel: 'high',
+    targets: ['mcp:' + name], recommendedAction: '检查配置', patch: {} });
+  const issues = [warning('a', 'one'), warning('b', 'two'), warning('c', 'one'), warning('d', 'unselected')];
+  const path = join(store.workspace, 'proposals.jsonl');
+  const contents = issues.map(item => JSON.stringify(item)).join('\n') + '\n';
+  await put(path, contents);
+  const patch = (name: string) => ({ name, config: { transport: 'stdio', command: process.execPath, args: [example] } });
+  const answer = (index: number, name: string) => ({ ...issues[index], issueId: issues[index].id, action: 'fix_config', patchJson: patch(name) });
+  let replies = [answer(0, 'one'), answer(1, 'unselected'), answer(3, 'unselected'),
+    { ...answer(2, 'one'), action: 'risk_warning', recommendedAction: '需要人工核对' }];
+  const requests: string[] = [];
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk.toString();
+    requests.push(body);
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ proposals: replies }) } }] }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const settings = await publicAiView(store);
+  await saveAiConfig(store, { ...settings, active: 'openai', webEnabled: false, providers: { ...settings.providers,
+    openai: { baseUrl: `http://127.0.0.1:${addr.port}/v1`, model: 'test' } } });
+  const [good, wrongTarget, unsolved] = await prepareRepairs(store, ['a', 'b', 'c']);
+  assert.equal(requests.length, 1);
+  assert.doesNotMatch(requests[0], /unselected|同类内部排查/);
+  assert.match(requests[0], /只修复指定问题/);
+  assert.equal(await readFile(path, 'utf8'), contents);
+  assert.doesNotMatch(await readFile(cursor, 'utf8'), /probe.mjs/);
+  assert.ok('reason' in wrongTarget && wrongTarget.reason.includes('未选中'));
+  assert.ok('reason' in unsolved && unsolved.reason === '需要人工核对');
+  assert.ok('review' in good, JSON.stringify(good));
+  const result = await decide(store, ['a'], 'apply', good.review);
+  assert.equal(result.applied, 1);
+  assert.deepEqual((await proposals(store)).map(item => item.id), ['b', 'c', 'd']);
+  assert.match(await readFile(cursor, 'utf8'), /probe.mjs/);
+  assert.deepEqual((await store.state()).mcps.find(item => item.id === 'one')?.health?.tools, ['ping']);
+  await assert.rejects(decide(store, ['a'], 'apply', good.review), /关闭/);
+  await store.rollback(result.snapshot!);
+  assert.equal((await proposals(store)).length, 4);
+  assert.doesNotMatch(await readFile(cursor, 'utf8'), /probe.mjs/);
+  replies = [];
+  const [empty] = await prepareRepairs(store, ['a']);
+  assert.ok('reason' in empty && empty.reason.includes('没有可执行'));
+  assert.equal((await proposals(store)).length, 4);
+});
+
+test('ready repairs bypass AI, retain stale, no-op and failed configurations, and allow verified disable', async t => {
+  const store = await isolated(t);
+  const cursor = join(store.home, '.cursor', 'mcp.json');
+  await put(cursor, '{"mcpServers":{"one":{"command":"old"}}}');
+  await scan(store);
+  const fix = (id: string, command: string, args: string[] = []) => ({ id, action: 'fix_config', headline: '配置',
+    recommendedAction: '更新', riskLevel: 'high', targets: ['mcp:one'], patch: { name: 'one', config: { transport: 'stdio', command, args } } });
+  const rows = [fix('noop', 'old'), fix('bad', process.execPath, ['-e', 'process.exit(1)']),
+    { ...fix('dup', 'old'), action: 'deduplicate_merge', patch: { disable: ['mcp:one'] } }];
+  await put(join(store.workspace, 'proposals.jsonl'), rows.map(row => JSON.stringify(row)).join('\n'));
+  const [noop, bad, dup] = await prepareRepairs(store, ['noop', 'bad', 'dup']);
+  assert.ok('reason' in noop && noop.reason.includes('没有变化'));
+  assert.ok('review' in bad && 'review' in dup);
+  await assert.rejects(decide(store, ['bad'], 'apply', bad.review), /握手失败/);
+  assert.equal((await proposals(store)).length, 3);
+  assert.match(await readFile(cursor, 'utf8'), /old/);
+  await decide(store, ['dup'], 'apply', dup.review);
+  assert.doesNotMatch(await readFile(cursor, 'utf8'), /old/);
+  await assert.rejects(decide(store, ['bad'], 'apply', bad.review), /资产已变更/);
+  assert.deepEqual((await proposals(store)).map(item => item.id), ['noop', 'bad']);
+});
+
+test('confirmed disable of an inactive MCP only closes the selected proposal and is reversible', async t => {
+  const store = await isolated(t);
+  await importMcp(store, 'shrimp', { transport: 'stdio', command: 'never-run' });
+  const before = await store.state();
+  const issue = { action: 'deduplicate_merge', headline: '停用 shrimp', recommendedAction: '关闭',
+    targets: ['mcp:shrimp'], riskLevel: 'high', patch: { disable: ['mcp:shrimp'] } };
+  await put(join(store.workspace, 'proposals.jsonl'), ['first', 'second'].map(id => JSON.stringify({ ...issue, id })).join('\n'));
+  const [item] = await prepareRepairs(store, ['first']);
+  assert.ok('review' in item);
+  const result = await decide(store, ['first'], 'apply', item.review);
+  assert.equal(result.applied, 0);
+  assert.deepEqual(result.alreadyDisabled, ['mcp:shrimp']);
+  assert.deepEqual(await store.state(), before);
+  assert.deepEqual((await proposals(store)).map(p => p.id), ['second']);
+  await store.rollback(result.snapshot!);
+  assert.equal((await proposals(store)).length, 2);
+});
+
+test('missing repair endpoints explain how to recover without masking API errors', async () => {
+  for (const name of ['repair', 'repair/apply']) {
+    const missing = await requestError(name, new Response('404 Not Found', { status: 404 }));
+    assert.match(missing.message, /404.*重启.*刷新/);
+  }
+  const conflict = await requestError('repair', Response.json({ error: '正在处理另一个请求' }, { status: 409 }));
+  assert.equal(conflict.message, '正在处理另一个请求');
+});
+
+test('repair completion feedback distinguishes full, partial and no success', () => {
+  assert.match(repairMessage(1, 1), /修复完成/);
+  assert.match(repairMessage(1, 3), /已修复 1 条.*2 条未修复/);
+  assert.match(repairMessage(0, 1, [], 'mcp:demo：握手失败'), /未修复.*保留.*mcp:demo：握手失败/);
+  assert.match(repairMessage(0, 1, ['mcp:shrimp']), /shrimp 已停用.*关闭/);
+  assert.match(repairMessage(1, 3, ['mcp:shrimp'], '冲突'), /已修复 1 条.*1 条已停用.*1 条未修复.*冲突/);
+});
+
+test('project adapters keep independent switches, ownership and profile targets across roots', async t => {
+  const base = await isolated(t);
+  const a = new Store(join(base.home, 'project-a'));
+  const b = new Store(join(base.home, 'project-b'));
+  const client = (store: Store) => join(store.project!, '.cursor', 'mcp.json');
+  await put(client(a), '{"mcpServers":{"demo":{"command":"node"}}}');
+  await put(join(a.project!, '.claude', 'skills', 'local', 'SKILL.md'), '# Local');
+  await scan(a);
+  await profile(a, 'only-a', true);
+  assert.deepEqual((await sync(b, true)).changes, []);
+  await scan(b);
+  await toggle(b, 'mcp', 'demo', 'cursor-project', true);
+  await toggle(b, 'skill', 'local', 'claude-project', true);
+  assert.match(await readFile(client(b), 'utf8'), /demo/);
+  await profile(b, 'only-a');
+  assert.doesNotMatch(await readFile(client(b), 'utf8'), /demo/);
+  assert.match(await readFile(client(a), 'utf8'), /demo/);
+  assert.match(await readFile(join(a.project!, '.claude', 'skills', 'local', 'SKILL.md'), 'utf8'), /Local/);
+  await assert.rejects(removeAsset(b, 'mcp', 'demo'), /原项目/);
+  assert.deepEqual((await sync(a, true)).changes.filter(change => change.path === client(a)), []);
+});
+
+test('sync refuses changes not present at preview time', async t => {
+  const store = await isolated(t);
+  await put(join(store.home, '.claude', 'skills', 'demo', 'SKILL.md'), '# demo');
+  await scan(store);
+  const check = await sync(store, true);
+  assert.ok(check.changes.length);
+  await toggle(store, 'skill', 'demo', 'claude', false);
+  const history = await store.history();
+  await assert.rejects(sync(store, false, check.planId), /重新预览/);
+  assert.equal((await store.history()).length, history.length);
+});
+
+
+test('scan can recover missing canonical Skill from an unchanged copy without discarding the last copy', async t => {
+  const store = await isolated(t);
+  const local = join(store.home, '.cursor', 'skills', 'recover', 'SKILL.md');
+  const canonical = join(store.skills, 'recover');
+  await put(local, '# important');
+  await scan(store);
+  await rm(canonical, { recursive: true });
+  await assert.rejects(toggle(store, 'skill', 'recover', 'cursor', false), /扫描恢复/);
+  assert.equal(await readFile(local, 'utf8'), '# important');
+  assert.match((await scan(store)).warnings.join(' '), /恢复 Skill/);
+  assert.equal(await readFile(join(canonical, 'SKILL.md'), 'utf8'), '# important');
 });

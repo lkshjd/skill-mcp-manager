@@ -217,6 +217,23 @@ export const saveAiInput = z.object({
   clearKey: z.boolean().optional(),
 });
 
+function checkKeyDestination(protocol: AiProtocol, saved: string, requested: string) {
+  const origin = (url: string) => URL.parse(url || defaultProviders[protocol].baseUrl)?.origin;
+  if (origin(saved) !== origin(requested)) throw Error(`${protocol} 接口地址已切换，请重新输入 API Key 或先清除旧密钥`);
+}
+
+export async function clearAiKey(store: Store, protocol: AiProtocol) {
+  return store.locked(async () => {
+    const values = await vault(store);
+    const key = aiSecretKeys[protocol];
+    if (Object.hasOwn(values, key)) {
+      delete values[key];
+      await store.commit('清除 AI 协议密钥 ' + protocol, [await store.change(store.secrets, file(await secretFile(store, values)))]);
+    }
+    return publicAiView(store);
+  });
+}
+
 export async function saveAiConfig(store: Store, input: z.infer<typeof saveAiInput>) {
   const parsed = saveAiInput.parse(input);
   for (const protocol of allProtocols) {
@@ -225,6 +242,11 @@ export async function saveAiConfig(store: Store, input: z.infer<typeof saveAiInp
   }
   return store.locked(async () => {
     const values = { ...await vault(store) };
+    const current = await readAiConfig(store);
+    for (const protocol of allProtocols) {
+      if (!values[aiSecretKeys[protocol]] || (protocol === parsed.active && (parsed.clearKey || parsed.apiKey?.trim()))) continue;
+      checkKeyDestination(protocol, current.providers[protocol].baseUrl, parsed.providers[protocol].baseUrl);
+    }
     const envName = aiSecretKeys[parsed.active];
     if (parsed.clearKey) delete values[envName];
     else if (parsed.apiKey && parsed.apiKey.trim()) values[envName] = parsed.apiKey.trim();
@@ -246,10 +268,12 @@ export const probeAiInput = z.object({
   apiKey: z.string().max(8000).optional(),
 });
 
-async function resolveKey(store: Store, protocol: AiProtocol, explicit?: string) {
+async function resolveKey(store: Store, protocol: AiProtocol, baseUrl: string, explicit?: string) {
   if (explicit && explicit.trim()) return explicit.trim();
   const secrets = await vault(store);
-  return secrets[aiSecretKeys[protocol]] ?? '';
+  const key = secrets[aiSecretKeys[protocol]] ?? '';
+  if (key) checkKeyDestination(protocol, (await readAiConfig(store)).providers[protocol].baseUrl, baseUrl);
+  return key;
 }
 
 function parseSseDataEvents(raw: string): Record<string, unknown>[] {
@@ -275,7 +299,7 @@ export async function fetchProviderModels(store: Store, input: z.infer<typeof pr
   if (parsed.protocol === 'codex') {
     return { models: ['gpt-5.4', 'gpt-5.3-codex', 'gpt-5', 'o3', 'o4-mini', 'gpt-4.1'] };
   }
-  const key = await resolveKey(store, parsed.protocol, parsed.apiKey);
+  const key = await resolveKey(store, parsed.protocol, parsed.baseUrl, parsed.apiKey);
   let url = '';
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (parsed.protocol === 'openai') {
@@ -567,13 +591,14 @@ async function callGemini(url: string, key: string, body: Record<string, unknown
 export async function testAiConnection(store: Store, input: z.infer<typeof probeAiInput>) {
   const parsed = probeAiInput.parse(input);
   const started = Date.now();
-  const key = await resolveKey(store, parsed.protocol, parsed.apiKey);
+  const key = await resolveKey(store, parsed.protocol, parsed.baseUrl, parsed.apiKey);
   if (parsed.protocol === 'codex') {
     if (parsed.baseUrl) cleanBaseUrl(parsed.baseUrl, 'https://api.openai.com/v1');
     return {
       ok: true,
       latencyMs: Date.now() - started,
-      detail: parsed.baseUrl ? `Codex SDK 将使用自定义端点 ${parsed.baseUrl}` : 'Codex SDK 已就绪（使用本机 Codex 会话或环境变量）',
+      configOnly: true,
+      detail: '仅检查了配置格式，未验证登录状态或实际模型连接',
     };
   }
   const signal = AbortSignal.timeout(20_000);

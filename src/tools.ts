@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 import { runWebSearch, stripHtml } from './public-search.js';
 import { catalogQuery, searchCatalog } from './catalog.js';
 import { checkMcp, fetchPreview, forModel, probe } from './actions.js';
-import { render, vault } from './core.js';
+import { secretNames } from './core.js';
 import { definition, id } from './schema.js';
 import { notes, Store } from './storage.js';
 
@@ -194,9 +194,11 @@ export async function executeAgentTool(name: string, args: Record<string, unknow
         if (args.config && typeof args.config === 'object') {
           const parsedDef = definition.parse(args.config);
           if (parsedDef.transport === 'stdio') return JSON.stringify({ error: '本地 MCP 命令须先审核并在资产矩阵中确认探测' });
-          const compiled = render(parsedDef, await vault(ctx.store));
-          const tools = await probe(compiled);
-          return JSON.stringify({ status: 'healthy', tools });
+          if (!ctx.webEnabled || secretNames(JSON.stringify(parsedDef)).length) {
+            return JSON.stringify({ error: '联网关闭或拟议配置引用本地凭据，请先审阅并手动探测' });
+          }
+          const tools = await probe(parsedDef);
+          return forModel(JSON.stringify({ status: 'healthy', tools }), ctx.secrets);
         }
         return JSON.stringify({ error: '请提供已有 MCP 的 name，或拟测试的 config 对象' });
       }

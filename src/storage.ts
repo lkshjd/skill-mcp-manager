@@ -30,7 +30,7 @@ export const json = (value: unknown) => JSON.stringify(value, null, 2) + '\n';
 export const data = (entry: Entry) => entry.kind === 'file' ? Buffer.from(entry.data, 'base64').toString('utf8') : undefined;
 export const file = (content: string, mode = 0o600): Entry => ({ kind: 'file', data: Buffer.from(content).toString('base64'), mode });
 
-async function tree(path: string): Promise<TreeItem[]> {
+async function tree(path: string, checkout: boolean): Promise<TreeItem[]> {
   let total = 0;
   const items: TreeItem[] = [];
   async function walk(full: string, name: string) {
@@ -39,7 +39,11 @@ async function tree(path: string): Promise<TreeItem[]> {
     if (stat.isDirectory()) {
       items.push({ path: name, mode });
       for (const item of (await readdir(full)).sort()) {
-        if (item !== '.git') await walk(join(full, item), name ? name + '/' + item : item);
+        if (item.toLowerCase() === '.git') {
+          if (checkout && !name) continue;
+          throw Error('Skill 包含 .git，无法安全替换或移除工作目录：' + full);
+        }
+        await walk(join(full, item), name ? name + '/' + item : item);
       }
     } else if (stat.isFile()) {
       total += stat.size;
@@ -51,17 +55,17 @@ async function tree(path: string): Promise<TreeItem[]> {
   return items;
 }
 
-export async function capture(path: string): Promise<Entry> {
-  try {
-    const stat = await lstat(path);
-    if (stat.isSymbolicLink()) return { kind: 'link', target: resolve(dirname(path), await readlink(path)) };
-    if (stat.isDirectory()) return { kind: 'tree', items: await tree(path) };
-    if (stat.isFile()) return { kind: 'file', data: (await readFile(path)).toString('base64'), mode: stat.mode & 0o777 };
-    throw Error('不支持的文件类型：' + path);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    return missing;
-  }
+export async function capture(path: string, options: { checkout?: boolean } = {}): Promise<Entry> {
+  const stat = await lstat(path).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  });
+  if (!stat) return missing;
+  // ENOENT below the root means the tree changed while reading, not that it is absent.
+  if (stat.isSymbolicLink()) return { kind: 'link', target: resolve(dirname(path), await readlink(path)) };
+  if (stat.isDirectory()) return { kind: 'tree', items: await tree(path, !!options.checkout) };
+  if (stat.isFile()) return { kind: 'file', data: (await readFile(path)).toString('base64'), mode: stat.mode & 0o777 };
+  throw Error('不支持的文件类型：' + path);
 }
 
 const comparableMode = (mode: number) => process.platform === 'win32' ? 0 : mode;
@@ -184,6 +188,12 @@ export class Store {
   readonly aiSettings = join(this.private, 'registry', 'ai.json');
   readonly journal = join(this.private, 'pending.json');
   readonly settings = join(this.private, 'registry', 'adapters.json');
+  private readonly primaryProject = join(this.private, 'registry', 'primary-project.json');
+
+  private projectKey() {
+    const root = resolve(this.project!);
+    return digest(process.platform === 'win32' ? root.toLowerCase() : root).slice(0, 16);
+  }
 
   constructor(readonly project?: string) {}
 
@@ -222,10 +232,15 @@ export class Store {
     }
   }
 
-  async adapters() {
+  async adapters(): Promise<(Adapter & { alias?: string })[]> {
     const custom = await notes(this.settings);
     const all = custom === undefined ? defaults : adapter.array().parse(JSON.parse(custom));
+    // Preserve historical agent IDs for the first project. All other roots get independent
+    // ownership fingerprints, matrix entries and gateway tags; CLI aliases stay unchanged.
+    const primary = this.project && await notes(this.primaryProject);
+    const suffix = primary && JSON.parse(primary) !== this.projectKey() ? '-' + this.projectKey() : '';
     const active = await Promise.all(all.filter(item => !item.project || !!this.project).map(async item => {
+      if (item.project && suffix) return { ...item, id: item.id.slice(0, 100 - suffix.length) + suffix, alias: item.id };
       let next = item;
       if (next.id === 'codex' && (next.direct || next.skills === '@skills' || next.skills === '@shared-skills')) {
         const { direct: _direct, ...rest } = next;
@@ -335,7 +350,12 @@ export class Store {
 
   async registryChanges(state: State) {
     const verified = registry.parse(state);
-    return Promise.all((Object.keys(keys) as (keyof State)[]).map(name =>
+    const changes = await Promise.all((Object.keys(keys) as (keyof State)[]).map(name =>
       this.change(this.register(name), file(json(verified[name])))));
+    if (this.project) {
+      const binding = await this.change(this.primaryProject, file(json(this.projectKey())));
+      if (binding.before.kind === 'missing') changes.push(binding);
+    }
+    return changes;
   }
 }

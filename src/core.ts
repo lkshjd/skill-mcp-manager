@@ -105,7 +105,7 @@ function codexPath(path: unknown) {
 
 const gatewayName = 'smm-gateway';
 const gatewayPort = z.number().int().min(1024).max(65535);
-const gatewaySchema = z.object({ port: gatewayPort.optional(), owned: z.record(id, z.string()) });
+const gatewaySchema = z.object({ port: gatewayPort.optional(), configFingerprint: z.string().optional(), owned: z.record(id, z.string()) });
 
 export async function gatewayState(store: Store) {
   return gatewaySchema.parse(JSON.parse(await notes(store.gatewaySettings) ?? '{"owned":{}}'));
@@ -120,78 +120,99 @@ export async function gatewayMode(store: Store, port?: number) {
   });
 }
 
-export async function migrateLegacySkills(store: Store) {
-  const state = await store.state();
-  if (!state.skills.length) return;
-  const pending: { id: string; legacy: string; canonical: string; kind: 'dir' | 'link' }[] = [];
-  for (const item of state.skills) {
-    const canonical = join(store.skills, item.id);
-    const legacy = join(store.sharedSkills, item.id);
-    const canonicalStat = await lstat(canonical).catch(() => undefined);
-    const legacyStat = await lstat(legacy).catch(() => undefined);
-    if (!canonicalStat && legacyStat?.isDirectory()) {
-      pending.push({ id: item.id, legacy, canonical, kind: 'dir' });
-    } else if (canonicalStat && legacyStat?.isSymbolicLink()) {
-      const cap = await capture(legacy);
-      if (cap.kind === 'link' && fingerprint(cap) === fingerprint({ kind: 'link', target: canonical })) {
-        pending.push({ id: item.id, legacy, canonical, kind: 'link' });
-      }
-    }
-  }
-  if (!pending.length) return;
-  await store.locked(async () => {
-    const fresh = await store.state();
-    const changes: Change[] = [];
-    for (const { id: skillId, legacy, canonical, kind } of pending) {
-      const record = fresh.skills.find(item => item.id === skillId);
-      if (!record) continue;
-      if (kind === 'dir') {
-        if (await lstat(canonical).catch(() => undefined)) continue;
-        const snapshot = await capture(legacy);
-        if (snapshot.kind !== 'tree') continue;
-        changes.push(await store.change(canonical, snapshot));
-        changes.push({ path: legacy, before: snapshot, after: missing });
-      } else {
-        const before = await capture(legacy);
-        if (before.kind !== 'link') continue;
-        changes.push({ path: legacy, before, after: missing });
-      }
-      // Clear stale shared-dir ownership so Antigravity syncs cleanly into ~/.gemini/config/skills
-      delete record.owned.antigravity;
-      if (!record.enabled.includes('antigravity')) record.enabled.push('antigravity');
-    }
-    if (changes.length) {
-      const agTargetChanges = await syncPlan(store, fresh, undefined, changes);
-      const unique = new Map<string, Change>();
-      for (const ch of [...changes, ...agTargetChanges]) unique.set(ch.path, ch);
-      await store.commit('迁移 Skill 至各客户端独立目录（彻底隔离开关）', [...unique.values(), ...await store.registryChanges(fresh)]);
-    }
+async function statIfPresent(path: string) {
+  return lstat(path).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
   });
 }
 
+// Stage legacy moves alongside the requested operation. Reads and previews must never commit them.
+async function legacyPlan(store: Store, state: State, only?: string) {
+  const changes: Change[] = [];
+  const migrated = new Set<string>();
+  for (const item of state.skills) {
+    if (only && item.id !== only) continue;
+    const legacy = join(store.sharedSkills, item.id);
+    const stat = await statIfPresent(legacy);
+    if (!stat) continue;
+    const canonical = join(store.skills, item.id);
+    const current = await statIfPresent(canonical);
+    if (current && !stat.isSymbolicLink()) continue;
+    const previous = await capture(legacy);
+    if (!current) {
+      const source = previous.kind === 'link' ? await capture(await realpath(legacy)) : previous;
+      if (source.kind !== 'tree') continue;
+      await skillMeta(legacy, item.id);
+      changes.push({ path: canonical, before: missing, after: source });
+      // External links and their targets belong to the user, not this migration.
+      if (previous.kind === 'tree') changes.push({ path: legacy, before: previous, after: missing });
+    } else if (pointsTo(previous, canonical)) {
+      changes.push({ path: legacy, before: previous, after: missing });
+    } else continue;
+    // A shared-path fingerprint cannot authorize replacing an independent client directory.
+    delete item.owned.antigravity;
+    delete item.owned.codex;
+    migrated.add(keyOf('skill', item.id));
+  }
+  return { changes, migrated };
+}
+
+function pointsTo(entry: Entry, target: string) {
+  return entry.kind === 'link' && fingerprint(entry) === fingerprint({ kind: 'link', target });
+}
+
+function setEnabled(item: { enabled: string[] }, agent: string, enabled: boolean) {
+  if (enabled === item.enabled.includes(agent)) return;
+  if (enabled) item.enabled.push(agent);
+  else item.enabled = item.enabled.filter(value => value !== agent);
+}
+
+function sameDefinition(left: Definition, right: Definition, values: Record<string, string>) {
+  if (digest(left) === digest(right)) return true;
+  try { return digest(render(left, values)) === digest(render(right, values)); }
+  catch { return false; }
+}
+
 export async function scan(store: Store) {
-  await migrateLegacySkills(store);
   return store.locked(async () => {
     const state = await store.state();
-    const changes: Change[] = [];
+    const { changes, migrated } = await legacyPlan(store, state);
     const warnings: string[] = [];
     const values = { ...await vault(store) };
     const oldVault = digest(values);
     const skills = new Map(state.skills.map(item => [item.id.toLowerCase(), item]));
     const mcps = new Map(state.mcps.map(item => [item.id, item]));
     const targets = await store.adapters();
+    const missingSources = new Set(state.skills.filter(item => !migrated.has(keyOf('skill', item.id))).map(item => item.id));
 
     for (const item of [{ id: 'shared', label: '资产库', skills: '@skills' }, ...targets]) {
       const locations = [item.skills, ...('scanSkills' in item ? item.scanSkills ?? [] : [])];
       for (const location of new Set(locations)) {
         if (item.id !== 'shared' && location === '@skills') continue;
         const root = store.path(location);
-        for (const dir of await dirs(root)) {
+        const entries = await dirs(root);
+        if (item.id !== 'shared' && location === item.skills) {
+          const present = new Set(entries.map(dir => dir.name.toLowerCase()));
+          for (const record of skills.values()) {
+            if (record.owned[item.id] && !present.has(record.id.toLowerCase())) {
+              delete record.owned[item.id];
+              setEnabled(record, item.id, false);
+              warnings.push(`${item.label} 已在外部移除 Skill：${record.id}`);
+            }
+          }
+        }
+        for (const dir of entries) {
           const key = id.safeParse(dir.name);
           if (!key.success || (!dir.isDirectory() && !dir.isSymbolicLink())) continue;
           const local = join(root, dir.name);
           try {
-            if (!await notes(join(local, 'SKILL.md'))) continue;
+            if (!await notes(join(local, 'SKILL.md'))) {
+              if (location === item.skills && skills.get(dir.name.toLowerCase())?.owned[item.id]) {
+                warnings.push(`${item.label} Skill 缺少 SKILL.md：${dir.name}`);
+              }
+              continue;
+            }
             const mainId = skills.get(dir.name.toLowerCase())?.id ?? dir.name;
             const destination = join(store.skills, mainId);
             let record = skills.get(dir.name.toLowerCase());
@@ -207,9 +228,22 @@ export async function scan(store: Store) {
               }
               skills.set(dir.name.toLowerCase(), record);
             }
-            if (item.id === 'shared') continue;
-            if (location !== item.skills || record.owned[item.id]) continue;
+            if (item.id === 'shared') {
+              missingSources.delete(mainId);
+              continue;
+            }
+            if (location !== item.skills) continue;
             const observed = await capture(local);
+            const unchanged = record.owned[item.id] === fingerprint(observed);
+            if (unchanged && observed.kind === 'tree' && missingSources.has(mainId)) {
+              const restore = await store.change(destination, observed);
+              if (restore.before.kind === 'missing') {
+                changes.push(restore);
+                missingSources.delete(mainId);
+                warnings.push(`已根据受管副本恢复 Skill 真源：${mainId}`);
+              }
+            }
+            if (unchanged && (observed.kind !== 'link' || pointsTo(observed, destination))) continue;
             const canonical = changes.find(change => change.path === destination)?.after ?? await capture(await realpath(destination));
             const content = observed.kind === 'link' ? await capture(await realpath(local)) : observed;
             if (fingerprint(content) !== fingerprint(canonical)) {
@@ -217,7 +251,7 @@ export async function scan(store: Store) {
               continue;
             }
             record.owned[item.id] = fingerprint(observed);
-            if (!record.enabled.includes(item.id)) record.enabled.push(item.id);
+            setEnabled(record, item.id, true);
           } catch (error) {
             warnings.push(item.label + ' / ' + dir.name + '：' + (error as Error).message);
           }
@@ -225,10 +259,20 @@ export async function scan(store: Store) {
       }
     }
 
+    for (const name of missingSources) warnings.push(`资产库缺少 Skill 真源：${name}`);
     const gateway = await gatewayState(store);
+    // Defer removals until all clients have been checked, so conflicts do not depend on scan order.
+    const removed: { agent: Adapter; record: State['mcps'][number] }[] = [];
     for (const agent of targets) {
       try {
         const config = await configFile(store, agent);
+        if (gateway.owned[agent.id]) {
+          const current = config.entries[gatewayName];
+          if (!current || digest(current) !== gateway.owned[agent.id]) warnings.push(`${agent.label} 网关配置已在外部变动`);
+        }
+        for (const record of state.mcps) {
+          if (record.owned[agent.id] && !Object.hasOwn(config.entries, record.id)) removed.push({ agent, record });
+        }
         for (const [name, value] of Object.entries(config.entries)) {
           if (!id.safeParse(name).success || name === gatewayName && gateway.owned[agent.id]) continue;
           try {
@@ -236,21 +280,34 @@ export async function scan(store: Store) {
             const valuesForEntry = { ...values };
             const secured = redact(candidate, name, valuesForEntry);
             const record = mcps.get(name) ?? mcp.parse({ id: name, name, definition: secured });
-            if (record.owned[agent.id]) continue;
-            if (digest(record.definition) !== digest(secured)) {
-              warnings.push(agent.label + ' 同名 MCP 配置冲突：' + name);
-              continue;
+            const owned = record.owned[agent.id];
+            const observed = digest(value);
+            if (owned === observed) continue;
+            if (!sameDefinition(record.definition, secured, valuesForEntry)) {
+              if (!owned || Object.keys(record.owned).length !== 1 || gateway.port !== undefined) {
+                warnings.push(agent.label + ' 同名 MCP 配置冲突：' + name);
+                continue; // Keep the old fingerprint: sync must still reject this edit.
+              }
+              record.definition = secured;
+              delete record.health;
             }
-            Object.assign(values, valuesForEntry);
-            record.owned[agent.id] = digest(value);
-            if (object(value).enabled !== false && !record.enabled.includes(agent.id)) record.enabled.push(agent.id);
+            if (digest(record.definition) === digest(secured)) Object.assign(values, valuesForEntry);
+            record.owned[agent.id] = observed;
+            setEnabled(record, agent.id, object(value).enabled !== false);
+            if (owned) warnings.push(`已更新 ${agent.label} 在外部变动的 MCP：${name}`);
             mcps.set(name, record);
           } catch { warnings.push(agent.label + ' 无法识别 MCP：' + name); }
         }
       } catch (error) { warnings.push(agent.label + '：' + (error as Error).message); }
     }
+    for (const { agent, record } of removed) {
+      delete record.owned[agent.id];
+      if (gateway.port === undefined) setEnabled(record, agent.id, false);
+      warnings.push(`${agent.label} 已在外部移除 MCP：${record.id}`);
+    }
     state.skills = [...skills.values()];
     state.mcps = [...mcps.values()];
+    if (migrated.size) changes.push(...await syncPlan(store, state, { keys: migrated }, changes));
     if (!await notes(store.settings)) changes.push(await store.change(store.settings, file(json(defaults))));
     if (digest(values) !== oldVault) changes.push(await store.change(store.secrets, file(await secretFile(store, values))));
     const snapshot = await store.commit('扫描与收编', [...changes, ...await store.registryChanges(state)]);
@@ -260,22 +317,30 @@ export async function scan(store: Store) {
 
 export function keyOf(kind: 'skill' | 'mcp', id: string) { return kind + ':' + id; }
 
-export async function syncPlan(store: Store, state: State, only?: { kind: 'skill' | 'mcp'; id: string; agent?: string }, staged: Change[] = [], mode?: { port?: number }) {
+const managedMcpFields = new Set(['type', 'command', 'args', 'env', 'environment', 'cwd', 'enabled',
+  'url', 'httpUrl', 'serverUrl', 'headers', 'http_headers', 'env_http_headers', 'bearer_token_env_var']);
+
+type SyncScope = { keys: Set<string>; agent?: string; removing?: boolean };
+
+export async function syncPlan(store: Store, state: State, only?: SyncScope, staged: Change[] = [], mode?: { port?: number }) {
   const changes: Change[] = [];
-  const values = await vault(store);
-  const gateway = await gatewayState(store);
+  const includeMcp = !only || [...only.keys].some(key => key.startsWith('mcp:'));
+  const values = includeMcp ? await vault(store) : {};
+  const gateway: z.infer<typeof gatewaySchema> = includeMcp ? await gatewayState(store) : { owned: {} };
   const port = mode ? mode.port : gateway.port;
   const agents = await store.adapters();
   if (port !== undefined && state.mcps.some(item => item.id === gatewayName)) throw Error('资产库已使用保留的网关名称 ' + gatewayName);
-  if (mode && port !== gateway.port && Object.keys(gateway.owned).some(agent => !agents.some(item => item.id === agent))) {
-    throw Error('请从原项目切换 MCP 连接模式，当前缺少已接入网关的适配器');
+  const activeAgents = new Set(agents.map(agent => agent.id));
+  if (mode && port !== gateway.port && (Object.keys(gateway.owned).some(agent => !activeAgents.has(agent)) ||
+      state.mcps.some(item => item.enabled.some(agent => !activeAgents.has(agent))))) {
+    throw Error('其他项目仍有启用的 MCP，请先在对应项目关闭后再切换网关模式');
   }
-  const selected = (kind: 'skill' | 'mcp', id: string, agent: string) =>
-    mode ? kind === 'mcp' : !only || (only.kind === kind && only.id === id && (!only.agent || only.agent === agent));
+  const selected = (kind: 'skill' | 'mcp', id: string) =>
+    mode ? kind === 'mcp' : !only || only.keys.has(keyOf(kind, id));
   for (const agent of agents) {
     if (only?.agent && only.agent !== agent.id) continue;
-    const skills = state.skills.filter(item => selected('skill', item.id, agent.id));
-    const mcps = state.mcps.filter(item => selected('mcp', item.id, agent.id));
+    const skills = state.skills.filter(item => selected('skill', item.id));
+    const mcps = state.mcps.filter(item => selected('mcp', item.id));
     let codex: Awaited<ReturnType<typeof configFile>> | undefined;
     const edits: Edit[] = [];
     if (agent.direct && agent.style === 'codex' && skills.some(item => item.owned[agent.id])) {
@@ -308,17 +373,31 @@ export async function syncPlan(store: Store, state: State, only?: { kind: 'skill
         const source = join(store.skills, item.id);
         const path = join(store.path(agent.skills), item.id);
         const before = await capture(path);
-        if (before.kind !== 'missing' && owned !== fingerprint(before)) throw Error(agent.label + ' Skill 冲突：' + item.id);
+        const canonical = staged.find(change => change.path === source)?.after ?? await capture(source);
+        if (!only?.removing && canonical.kind === 'tree' && !canonical.items.some(file => file.path === 'SKILL.md' && file.data !== undefined)) {
+          throw Error('资产库缺少 SKILL.md，已停止同步：' + item.id);
+        }
+        const validOwned = pointsTo(before, source);
+        if (before.kind !== 'missing' && !validOwned) {
+          if (!only?.removing && canonical.kind === 'missing') throw Error('资产库找不到 Skill，请先扫描恢复：' + item.id);
+          // A link fingerprint identifies its destination, not the content at that destination.
+          const externalLink = before.kind === 'link';
+          const content = externalLink ? await capture(await realpath(path)) : before;
+          if ((externalLink || owned !== fingerprint(before)) && fingerprint(content) !== fingerprint(canonical)) {
+            throw Error(agent.label + ' Skill 冲突：' + item.id);
+          }
+        }
         if (!enabled) {
           delete item.owned[agent.id];
           changes.push({ path, before, after: missing });
           continue;
         }
-        const canonical = staged.find(change => change.path === source)?.after ?? await capture(source);
         if (canonical.kind !== 'tree' && canonical.kind !== 'link') throw Error('资产库找不到 Skill：' + item.id);
-        const validOwned = before.kind === 'link' && fingerprint(before) === fingerprint({ kind: 'link', target: source });
         const copy = process.env.SMM_SKILL_COPY === '1';
-        if (validOwned && !copy) continue;
+        if (validOwned && !copy) {
+          item.owned[agent.id] = fingerprint(before);
+          continue;
+        }
         const after: Entry = copy
           ? canonical.kind === 'link' ? await capture(await realpath(source)) : canonical
           : { kind: 'link', target: source };
@@ -349,17 +428,28 @@ export async function syncPlan(store: Store, state: State, only?: { kind: 'skill
       const existing = exists ? config.entries[item.id] : undefined;
       const enabled = item.enabled.includes(agent.id);
       if (exists && item.owned[agent.id] !== digest(existing)) throw Error(agent.label + ' MCP 冲突：' + item.id);
+      // A disabled native entry still carries user settings. Leave it alone unless uninstalling.
+      if (!enabled && exists && object(existing).enabled === false && !only?.removing) continue;
       if (!enabled || port !== undefined) {
         delete item.owned[agent.id];
         if (exists) edits.push({ path: [agent.key, item.id], value: undefined });
         continue;
       }
       const compiled = render(item.definition, values);
-      if (exists && object(existing).enabled !== false) {
-        try { if (digest(render(decode(agent, existing), values)) === digest(compiled)) continue; }
-        catch { /* replace a managed obsolete configuration */ }
+      if (exists && sameDefinition(decode(agent, existing), compiled, values)) {
+        if (object(existing).enabled !== false) continue;
+        const value = { ...object(existing), enabled: true };
+        item.owned[agent.id] = digest(value);
+        edits.push({ path: [agent.key, item.id, 'enabled'], value: true });
+        continue;
       }
       const value = encode(agent, compiled);
+      // Preserve client-specific options (timeouts, tool filters, etc.) on managed updates.
+      if (exists) {
+        for (const [key, field] of Object.entries(object(existing))) {
+          if (!managedMcpFields.has(key) && !Object.hasOwn(value, key)) value[key] = field;
+        }
+      }
       item.owned[agent.id] = digest(value);
       edits.push({ path: [agent.key, item.id], value });
     }
@@ -378,8 +468,16 @@ export async function syncPlan(store: Store, state: State, only?: { kind: 'skill
       }
       return [item.id, { type: config.transport, url: config.url, headers: config.headers, tags }];
     }));
-    changes.unshift(await store.change(store.gatewayConfig, file(json({ mcpServers: backends }))));
-    changes.push(await store.change(store.gatewaySettings, file(json({ port, owned: gateway.owned }))));
+    const backendChange = await store.change(store.gatewayConfig, file(json({ mcpServers: backends })));
+    const previous = fingerprint(backendChange.before);
+    const configFingerprint = fingerprint(backendChange.after);
+    if (previous !== configFingerprint && backendChange.before.kind !== 'missing' &&
+        (gateway.configFingerprint ? previous !== gateway.configFingerprint :
+          gateway.port === undefined && previous !== fingerprint(file(json({ mcpServers: {} }))))) {
+      throw Error('网关后端配置冲突，请检查外部修改：' + store.gatewayConfig);
+    }
+    changes.unshift(backendChange);
+    changes.push(await store.change(store.gatewaySettings, file(json({ port, owned: gateway.owned, configFingerprint }))));
   }
   return changes.filter(change => fingerprint(change.before) !== fingerprint(change.after));
 }
@@ -388,29 +486,32 @@ export function preview(changes: Change[]) {
   return changes.map(({ path, before, after }) => ({ path, change: before.kind === 'missing' ? 'add' : after.kind === 'missing' ? 'remove' : 'update' }));
 }
 
-export async function sync(store: Store, check = false) {
-  await migrateLegacySkills(store);
+export async function sync(store: Store, check = false, expectedPlan?: string) {
   const action = async () => {
     const state = await store.state();
-    const plan = await syncPlan(store, state);
-    return { changes: preview(plan), snapshot: check ? null : await store.commit('同步资产', [...plan, ...await store.registryChanges(state)]) };
+    const { changes } = await legacyPlan(store, state);
+    const plan = [...changes, ...await syncPlan(store, state, undefined, changes)];
+    const planId = digest(plan.map(change => [change.path, fingerprint(change.before), fingerprint(change.after)]));
+    if (expectedPlan !== undefined && expectedPlan !== planId) throw Error('同步内容已变动，请重新预览后再应用');
+    return { changes: preview(plan), planId, snapshot: check ? null : await store.commit('同步资产', [...plan, ...await store.registryChanges(state)]) };
   };
   return check ? action() : store.locked(action);
 }
 
 export async function toggle(store: Store, kind: 'skill' | 'mcp', name: string, agentId: string, enabled: boolean) {
-  if (kind === 'skill') await migrateLegacySkills(store);
   return store.locked(async () => {
     const state = await store.state();
     const item = (kind === 'skill' ? state.skills : state.mcps).find(item => item.id === name);
-    const agent = (await store.adapters()).find(item => item.id === agentId);
+    const agent = (await store.adapters()).find(item => item.id === agentId || item.alias === agentId);
     if (!item || !agent) throw Error('找不到资产或 Agent');
     if (kind === 'skill' && agent.direct) {
       if (agent.style !== 'codex') throw Error(agent.label + ' 直接读取共享 Skill，无法逐条关闭');
-      item.owned[agentId] ??= 'direct';
+      item.owned[agent.id] ??= 'direct';
     }
-    item.enabled = enabled ? [...new Set([...item.enabled, agentId])] : item.enabled.filter(id => id !== agentId);
-    const plan = await syncPlan(store, state, { kind, id: name, agent: agentId });
+    const { changes } = kind === 'skill' ? await legacyPlan(store, state, name) : { changes: [] };
+    setEnabled(item, agent.id, enabled);
+    const scope = { keys: new Set([keyOf(kind, name)]), agent: changes.length ? undefined : agent.id };
+    const plan = [...changes, ...await syncPlan(store, state, scope, changes)];
     return { changes: preview(plan), snapshot: await store.commit((enabled ? '开启 ' : '关闭 ') + name + ' / ' + agent.label, [...plan, ...await store.registryChanges(state)]) };
   });
 }
@@ -443,7 +544,8 @@ export async function profile(store: Store, name: string, save = false) {
         }
       }
     }
-    const plan = await syncPlan(store, state);
+    const { changes } = await legacyPlan(store, state);
+    const plan = [...changes, ...await syncPlan(store, state, undefined, changes)];
     return store.commit('切换场景 ' + name, [...plan, ...await store.registryChanges(state)]);
   });
 }
@@ -461,43 +563,57 @@ export async function updateSecret(store: Store, key: string, value: string) {
     const values = await vault(store);
     const safe = z.string().regex(/^[A-Za-z_]\w*$/).parse(key);
     const next = Object.fromEntries([...Object.entries(values), [safe, value]]);
-    return store.commit('更新凭据 ' + safe, [await store.change(store.secrets, file(await secretFile(store, next)))]);
+    const changes = [await store.change(store.secrets, file(await secretFile(store, next)))];
+    if (values[safe] !== value) {
+      const state = await store.state();
+      const affected = state.mcps.filter(item => item.health && secretNames(json(item.definition)).includes(safe));
+      for (const item of affected) delete item.health;
+      if (affected.length) changes.push(...await store.registryChanges(state));
+    }
+    return store.commit('更新凭据 ' + safe, changes);
   });
+}
+
+// Build one combined plan so every client config (and gateway) is patched exactly once.
+export async function removalPlan(store: Store, state: State, keys: Set<string>) {
+  const agents = await store.adapters();
+  const active = new Set(agents.map(agent => agent.id));
+  const skills = state.skills.filter(item => keys.has(keyOf('skill', item.id)));
+  const mcps = state.mcps.filter(item => keys.has(keyOf('mcp', item.id)));
+  if (!keys.size || skills.length + mcps.length !== keys.size) throw Error('卸载目标不存在或已过期');
+  for (const item of [...skills, ...mcps]) {
+    if ([...item.enabled, ...Object.keys(item.owned)].some(agent => !active.has(agent))) {
+      throw Error(`请在包含所有关联客户端的原项目中卸载：${item.id}`);
+    }
+    item.enabled = [];
+  }
+  const changes: Change[] = [];
+  for (const item of skills) {
+    const canonical = await store.change(join(store.skills, item.id), missing);
+    const legacyPath = join(store.sharedSkills, item.id);
+    const stat = await statIfPresent(legacyPath);
+    if (stat && canonical.before.kind === 'missing') throw Error('请先扫描迁移旧版 Skill：' + item.id);
+    if (stat?.isSymbolicLink()) {
+      const legacy = await capture(legacyPath);
+      if (pointsTo(legacy, canonical.path)) changes.push({ path: legacyPath, before: legacy, after: missing });
+    }
+    item.enabled = agents.filter(agent => agent.direct && agent.style === 'codex' && item.owned[agent.id]).map(agent => agent.id);
+    changes.push(canonical);
+  }
+  changes.unshift(...await syncPlan(store, state, { keys, removing: true }));
+  state.skills = state.skills.filter(item => !keys.has(keyOf('skill', item.id)));
+  state.mcps = state.mcps.filter(item => !keys.has(keyOf('mcp', item.id)));
+  for (const profile of state.profiles) for (const key of keys) delete profile.matrix[key];
+  return changes;
 }
 
 export async function removeAsset(store: Store, kind: 'skill' | 'mcp', name: string) {
   id.parse(name);
-  if (kind === 'skill') await migrateLegacySkills(store);
   return store.locked(async () => {
     const state = await store.state();
-    const agents = await store.adapters();
-    const list = kind === 'skill' ? state.skills : state.mcps;
-    const index = list.findIndex(item => item.id === name);
-    if (index < 0) throw Error('找不到资产：' + name);
-    const item = list[index];
-
-    if (kind === 'skill') {
-      // Enable codex direct entries briefly during syncPlan so any managed disabled entry in config.toml is cleanly removed.
-      item.enabled = agents.filter(agent => agent.direct && agent.style === 'codex' && item.owned[agent.id]).map(agent => agent.id);
-    } else {
-      item.enabled = [];
-    }
-
-    const plan = await syncPlan(store, state, { kind, id: name });
-    const changes: Change[] = [...plan];
-
-    if (kind === 'skill') {
-      changes.push(await store.change(join(store.skills, name), missing));
-      state.skills.splice(index, 1);
-    } else {
-      state.mcps.splice(index, 1);
-    }
-
-    const assetKey = keyOf(kind, name);
-    for (const prof of state.profiles) {
-      delete prof.matrix[assetKey];
-    }
-
+    const item = (kind === 'skill' ? state.skills : state.mcps).find(item => item.id === name);
+    if (!item) throw Error('找不到资产：' + name);
+    const changes = await removalPlan(store, state, new Set([keyOf(kind, name)]));
     const label = (kind === 'skill' ? '卸载 Skill ' : '卸载 MCP ') + item.name;
     const snapshot = await store.commit(label, [...changes, ...await store.registryChanges(state)]);
     return { changes: preview(changes), snapshot };

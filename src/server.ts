@@ -9,8 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { extname, join } from 'node:path';
 import { z } from 'zod';
 import { checkMcp, fetchPreview, importMcp, importSkill, parseImport, view } from './actions.js';
-import { fetchProviderModels, probeAiInput, publicAiView, readAiConfig, saveAiConfig, saveAiInput, testAiConnection } from './ai.js';
-import { decide, proposals, runAssistant } from './assistant.js';
+import { aiProtocol, clearAiKey, fetchProviderModels, probeAiInput, publicAiView, readAiConfig, saveAiConfig, saveAiInput, testAiConnection } from './ai.js';
+import { decide, prepareRepairs, proposals, runAssistant, type RepairReview } from './assistant.js';
 import { gatewayMode, profile, removeAsset, scan, secretNames, sync, toggle, updateSecret } from './core.js';
 import { catalogQuery, trendingCatalog, type DiscoveryCandidate } from './catalog.js';
 import { assignCategories, categoryAssignment, classifyInbox, discover, installReviewed, prepareInstall, type InstallReview } from './discovery.js';
@@ -48,13 +48,17 @@ export async function ui(store: Store, port: number, browser: boolean) {
   app.get('/api/view', async c => c.json(await view(store)));
   app.get('/api/ai', async c => c.json(await publicAiView(store)));
   app.post('/api/ai', async c => c.json(await saveAiConfig(store, saveAiInput.parse(await c.req.json()))));
+  app.post('/api/ai/clear-key', async c => c.json(await clearAiKey(store, aiProtocol.parse((await c.req.json()).protocol))));
   app.post('/api/ai/test', async c => c.json(await testAiConnection(store, probeAiInput.parse(await c.req.json()))));
   app.post('/api/ai/models', async c => c.json(await fetchProviderModels(store, probeAiInput.parse(await c.req.json()))));
   app.get('/api/history', async c => c.json((await store.history()).map(({ id, label, createdAt }) => ({ id, label, createdAt }))));
   app.get('/api/proposals', async c => c.json(await proposals(store)));
   app.get('/api/check', async c => c.json(await sync(store, true)));
   app.post('/api/scan', async c => c.json(await scan(store)));
-  app.post('/api/sync', async c => c.json(await sync(store)));
+  app.post('/api/sync', async c => {
+    const { planId } = z.object({ planId: z.string().length(64) }).parse(await c.req.json());
+    return c.json(await sync(store, false, planId));
+  });
   app.post('/api/toggle', async c => {
     const body = z.object({ kind: type, name: id, agent: id, enabled: z.boolean() }).parse(await c.req.json());
     return c.json(await toggle(store, body.kind, body.name, body.agent, body.enabled));
@@ -93,22 +97,27 @@ export async function ui(store: Store, port: number, browser: boolean) {
     return c.json({ snapshot });
   });
   app.post('/api/decision', async c => {
-    const body = z.object({ ids: id.array().max(30), mode: z.enum(['ignore', 'apply', 'low']) }).parse(await c.req.json());
+    const body = z.object({ ids: id.array().max(1000), mode: z.enum(['ignore', 'apply', 'low']) }).parse(await c.req.json());
     return c.json(await decide(store, body.ids, body.mode));
   });
-  const tickets = new Map<string, { value: DiscoveryCandidate | InstallReview; expires: number }>();
-  function ticket(value: DiscoveryCandidate | InstallReview) {
-    for (const [key, record] of tickets) if (record.expires <= Date.now()) tickets.delete(key);
-    if (tickets.size >= 300) tickets.delete(tickets.keys().next().value!);
-    const key = randomUUID();
-    tickets.set(key, { value, expires: Date.now() + 30 * 60_000 });
-    return key;
+  function createTickets<T>(expired: string) {
+    const tickets = new Map<string, { value: T; expires: number }>();
+    function ticket(value: T) {
+      for (const [key, record] of tickets) if (record.expires <= Date.now()) tickets.delete(key);
+      if (tickets.size >= 300) tickets.delete(tickets.keys().next().value!);
+      const key = randomUUID();
+      tickets.set(key, { value, expires: Date.now() + 30 * 60_000 });
+      return key;
+    }
+    function lookup(key: string) {
+      const record = tickets.get(key);
+      if (!record || record.expires <= Date.now()) throw Error(expired);
+      return record.value;
+    }
+    return { ticket, lookup, tickets };
   }
-  function lookup(key: string) {
-    const record = tickets.get(key);
-    if (!record || record.expires <= Date.now()) throw Error('安装信息已过期，请重新检索');
-    return record.value;
-  }
+  const { ticket, lookup, tickets } = createTickets<DiscoveryCandidate | InstallReview>('安装信息已过期，请重新检索');
+  const repairs = createTickets<RepairReview>('修复方案已过期，请重新审阅');
   const publish = (candidate: DiscoveryCandidate) => ({ ...candidate, requiredEnv: candidate.kind === 'mcp' ? secretNames(JSON.stringify(candidate.installSpec)) : [], ticket: ticket(candidate) });
   app.get('/api/trending', async c => {
     if (!(await readAiConfig(store)).webEnabled) throw Error('请先在 AI 设置中开启联网搜索');
@@ -163,6 +172,17 @@ export async function ui(store: Store, port: number, browser: boolean) {
     });
   });
   app.post('/api/inbox/classify', c => aiStream(c, options => classifyInbox(store, options)));
+  app.post('/api/repair', async c => {
+    const { ids } = z.object({ ids: id.array().min(1).max(30) }).parse(await c.req.json());
+    return aiStream(c, async options => (await prepareRepairs(store, ids, options)).map(item =>
+      'review' in item ? { id: item.id, plan: item.review.plan, ticket: repairs.ticket(item.review) } : item));
+  });
+  app.post('/api/repair/apply', async c => {
+    const { ticket } = z.object({ ticket: z.guid() }).parse(await c.req.json());
+    const review = repairs.lookup(ticket);
+    repairs.tickets.delete(ticket);
+    return c.json(await decide(store, [review.issue.id], 'apply', review));
+  });
   app.post('/api/assistant', async c => {
     const { prompt, threadId, locale } = z.object({
       prompt: z.string().trim().min(1).max(10_000),

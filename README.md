@@ -35,7 +35,7 @@
 | 能力模块 | 说明 |
 | :--- | :--- |
 | **🎛️ 多端独立矩阵开关** | 一页管理 **7 大主流 Agent**（Claude Code、Codex、Cursor、Gemini CLI、Antigravity、Windsurf、OpenCode）+ 项目级适配器；每个客户端独立目录软链（Windows 自动用免管理员权限 **Junction** + 占用退避重试），关掉谁就彻底隔离谁，绝不串台 |
-| **🤖 自主查证与修复的 AI 助理** | 内置 `search_catalog`、`web_search`、`fetch_url`、`check_path`、`probe_mcp`、`read_skill`、`preview_github_skill` 通用 Agent 工具箱；支持**一键中文分类整理、重复清理、配置体检、勾选问题一键 AI 修复、粘贴 GitHub 链接或零散片段万能导入** |
+| **🤖 自主查证与修复的 AI 助理** | 内置 `search_catalog`、`web_search`、`fetch_url`、`check_path`、`probe_mcp`、`read_skill`、`preview_github_skill` 通用 Agent 工具箱；支持**一键中文分类整理、重复清理、配置体检、勾选问题并确认 AI 修复、粘贴 GitHub 链接或零散片段万能导入** |
 | **🔌 6 大 AI 协议开箱即用** | **Codex SDK**（本机免配）、**OpenAI Chat**（`/v1/chat/completions`）、**OpenAI Responses**（`/v1/responses`）、**Claude Messages**（`/v1/messages`）、**Google Gemini**（`/v1beta/...:generateContent`）、**Azure OpenAI**，内置 DeepSeek / OpenRouter / SiliconFlow / 通义 / 智谱 / Kimi / Ollama 一键预设 |
 | **🛡️ 无损编辑 + 时光机回滚** | JSONC（`jsonc-parser`）与 TOML（`toml-eslint-parser`）精准局部 patch，**完整保留原有注释与非受管配置**；每次写入前自动快照 + WAL 崩溃恢复 + 外部修改冲突检测，卸载/修改随时一键回滚 |
 | **🔐 凭据自动脱敏隔离** | 扫描时自动把敏感 Token / API Key 抽离至 `~/.agents/.smm/.env.local`（`${ENV_VAR}` 引用），喂给 AI 的索引与报错全程脱敏，**明文密钥永不进入模型上下文** |
@@ -51,6 +51,13 @@
 点击「选择并安装」后，可审阅实际 MCP 命令、URL 和环境变量，或查看 Skill 的固定提交与目录。安装后进入「新添加」，客户端默认全部关闭。可以在那里手动分发、确认 AI 分类建议、手动归类或卸载。MCP 连通性探测需要单独勾选或点击。它可能执行审阅过的本地命令。手动启用资产时，原生模式按客户端约定渲染配置，管理器的资产定义保留环境变量引用。
 
 凭据库使用独立的本地 `vault.key` 加密 `.env.local`。旧版 dotenv 文件仍可读取，并在下次写入凭据时转为加密格式。跨机器迁移可重新录入凭据。请将 `.env.local` 和 `vault.key` 都排除在版本控制外。
+
+### 扫描、同步与冲突处理
+
+- **扫描本机**重新读取客户端。已收编的资产在某个客户端被删除时，只取消该端的启用状态，保留资产库记录；配置无法解析时不会当作删除。单客户端的 MCP 修改可重新收编，多端定义冲突时请先对照提示统一配置，再重新扫描。
+- **同步预览**和 `list` 不写入配置。旧版 Skill 迁移会在扫描或实际同步时随操作一起提交。Web 端应用同步前会再次比对预览，如内容已变动，需要重新预览。含 `.git` 的本地工作目录不会被当作普通 Skill 目录替换。
+- **项目隔离**：使用 `--project` 时，资产库仍共享，项目级开关和配置归属按项目路径区分。升级后若已有项目级记录，请先用原项目路径执行一次 `scan`，以便为旧客户端 ID 绑定正确的项目。其他项目可继续使用 `cursor-project`、`claude-project` 等 CLI 别名。卸载前请先在其他关联项目中关闭该资产。
+- **AI 修复**只处理选中问题。确认后执行，成功时关闭对应原问题，失败或没有可执行方案时保留原问题。切换 AI 服务地址到不同来源时，请重新输入密钥或先清除旧密钥。
 
 ## ⚡ 快速开始
 
@@ -69,10 +76,12 @@ npm run build
 node dist/cli.js ui
 ```
 
+> **从旧版升级**：先在运行管理台的终端按 `Ctrl+C` 停止旧服务，再依次运行 `git pull --ff-only`、`npm ci`、`npm run build` 和 `node dist/cli.js ui`。请打开新服务显示的地址。若 AI 修复提示接口不存在（404），仅刷新网页无法更新旧后台。
+
 打开页面后只需 **3 步**：
-1. 点击 **「扫描本机」**：自动探测并收编本机所有客户端现有的 Skill 和 MCP（自动生成初始快照，零风险）。
+1. 点击 **「扫描本机」**：自动探测并收编本机所有客户端现有的 Skill 和 MCP（写入变更时自动生成快照）。
 2. 打开 **「AI 设置」**：默认直接复用本机 Codex SDK；也可以 10 秒切到你常用的 OpenAI / Responses / Claude / Gemini / DeepSeek / Ollama 接口。
-3. 打开 **「AI 助理」**：点一下 **「一键分类整理」** 或 **「配置体检修复」**，审阅提案卡片后点击 **「采纳」** 即可。
+3. 打开 **「AI 助理」**：点一下 **「一键分类整理」** 或 **「MCP 配置体检」**，审阅提案卡片后点击 **「采纳」** 即可。
 
 ---
 
@@ -89,13 +98,13 @@ node dist/cli.js ui
 - **Azure OpenAI**：支持 `api-key` 鉴权与 Deployment 自动拼接。
 
 ### 自主调查与修复闭环
-当 AI 发现问题（例如 MCP 路径绑死旧版本号、缺少依赖、用途不明）时，勾选对应卡片点击 **「让 AI 查证并修复」**，助理会自动调用：
-- `check_path`：只读核对本机命令、文件与同级新版目录；
-- `probe_mcp`：对现有 MCP 或拟修复配置跑真实 `@modelcontextprotocol/sdk` 握手验活；
-- `web_search` / `fetch_url`：联网检索未知资产与官方文档（可在 AI 设置中随时开关）；
-- `read_skill` / `preview_github_skill`：精读 Skill 正文或拉取 GitHub 已验证的 40 位 `commit` 与目录结构。
+「开始分析」用于体检和生成提案。单条 **「让 AI 查证并修复」** 和批量 **「AI 修复已选」** 走独立流程，每次最多选 30 条：
 
-核实通过后产出可直接点 **「采纳」** 的可执行提案（`fix_config` / `import_asset` / `deduplicate_merge` / `remove_asset` / `classify_tag` / `create_profile`）。
+1. 已有配置修复或去重方案直接进入审阅，不再调用模型。风险提示只针对选中目标查证，不延续分析对话，也不追加新风险卡片。没有可执行方案时，原因显示在原卡片上。
+2. 核对实际命令、地址、凭据引用或停用目标；批量时逐项勾选同意，再点 **「确认修复」**。导入、卸载等操作仍需单独采纳。
+3. MCP 配置修复会先运行经确认的命令或连接远程服务，握手成功后才写入并同步；验证的是连通性，不代表所有工具的业务行为都正常。去重只停用指定重复项，不卸载资产。
+4. 每条方案独立提交，成功后关闭对应问题，可在时光机回滚。如果去重目标均已停用，确认后只关闭对应提案，不改资产配置，也不计为修复失败。
+5. 验证失败、资产已变更或同步冲突时，原问题会保留，其他已确认方案继续执行。提示框会显示首条失败原因；多条失败时，可在提案列表上方查看 **「本次修复未完成的原因」**。
 
 ---
 
@@ -194,7 +203,7 @@ node dist/cli.js rollback [snapshot-id]            # 一键回滚到指定快照
 ## 🧪 测试与开发
 
 ```bash
-npm test          # 运行 8 组全链路自动化测试（无损编辑、同步、回滚、脱敏、多协议 AI、卸载、工具调用）
+npm test          # 运行自动化测试（同步、回滚、脱敏、AI 定向修复、MCP 握手等）
 npm run build     # TypeScript 类型检查 + Vite 前端打包
 ```
 

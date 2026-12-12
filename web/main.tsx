@@ -1,4 +1,4 @@
-import { api, streamApi } from './api';
+import { repairMessage, api, streamApi } from './api';
 import { DiscoveryPanel } from './discovery';
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -73,10 +73,12 @@ type Proposal = {
   recommendedAction: string;
   riskLevel: 'low' | 'medium' | 'high';
   action: string;
+  patch: Record<string, unknown>;
   targets: string[];
   evidence?: string;
 };
 
+type SyncPreview = { planId: string; changes: { path: string; change: 'add' | 'remove' | 'update' }[] };
 type HistoryEntry = { id: string; label: string; createdAt: string };
 type Preview =
   | { kind: 'skill'; url: string; commit: string; skills: { directory: string; name: string; description: string }[] }
@@ -85,7 +87,7 @@ type Preview =
 const shortcuts = [
   { label: '一键分类整理', prompt: '将所有未分类或英文分类的资产按用途统一归类为简洁的简体中文分类（2-6字），并补充中文标签和中文一句话摘要' },
   { label: '同类干扰与冗余排查', prompt: '分别在 Skill 内部和 MCP 内部排查触发重叠、功能雷同、指令冲突或没必要同时存在的冗余项（Skill 与 MCP 之间互补不互相判重），对比保留最优项并给出停用或卸载提案' },
-  { label: '配置体检修复', prompt: '检查异常或配置有误的 MCP，结合报错信息用中文说明问题并给出修复提案' },
+  { label: 'MCP 配置体检', prompt: '检查异常或配置有误的 MCP，结合报错信息用中文说明问题并给出修复提案' },
 ];
 
 const allProtocols: AiProtocol[] = ['codex', 'openai', 'openai-responses', 'anthropic', 'gemini', 'azure-openai'];
@@ -323,6 +325,44 @@ function saveSessionAiDraft(draft?: Pick<AiView, 'active' | 'providers' | 'webEn
   } catch { /* ignore */ }
 }
 
+type RepairPlan = { id: string; ticket: string; plan: Proposal };
+type RepairOutcome = RepairPlan | { id: string; reason: string };
+const canRepair = (item: Proposal) => ['risk_warning', 'fix_config', 'deduplicate_merge'].includes(item.action);
+
+function RepairDialog({ results, proposals, cancel, apply }: {
+  results: RepairOutcome[];
+  proposals: Proposal[];
+  cancel: () => void;
+  apply: (plans: RepairPlan[]) => void;
+}) {
+  const [approved, setApproved] = useState<string[]>([]);
+  const plans = results.filter((r): r is RepairPlan => 'ticket' in r);
+  const selected = plans.length === 1 ? plans : plans.filter(r => approved.includes(r.id));
+  return (
+    <div className="overlay confirm" onClick={cancel}>
+      <section className="card repair-review" role="alertdialog" aria-modal="true" aria-label="确认修复" onClick={e => e.stopPropagation()}>
+        <div className="confirm-head"><ShieldAlert size={18} /><h2>确认修复</h2></div>
+        <p>请核对实际变更。{plans.some(r => r.plan.action === 'fix_config') && '验证 MCP 会运行下方本地命令或连接远程地址，并使用所列凭据。握手失败不会写入该方案。'}成功后将关闭对应问题，可在时光机回滚。</p>
+        {results.map(result => (
+          <div key={result.id} className="repair-item">
+            <strong>{proposals.find(p => p.id === result.id)?.headline}</strong>
+            {'reason' in result ? <p>无法修复：{result.reason}</p> : <>
+              <p>{actionNames[result.plan.action]} · {result.plan.recommendedAction}</p>
+              <pre className="install-config">{JSON.stringify(result.plan.patch, null, 2)}</pre>
+              {plans.length > 1 && <label><input type="checkbox" checked={approved.includes(result.id)}
+                onChange={e => setApproved(e.target.checked ? [...approved, result.id] : approved.filter(id => id !== result.id))} /> 已核对，同意执行此项</label>}
+            </>}
+          </div>
+        ))}
+        <div className="buttons">
+          <button autoFocus onClick={cancel}>取消</button>
+          <button className="primary" disabled={!selected.length} onClick={() => apply(selected)}>确认修复 ({selected.length})</button>
+        </div>
+      </section>
+    </div>
+  );
+}
+
 function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(initialTheme);
   const [data, setData] = useState<View>();
@@ -332,6 +372,7 @@ function App() {
     return cached
       ? {
           ...defaultAiView,
+          webEnabled: cached.webEnabled ?? defaultAiView.webEnabled,
           active: allProtocols.includes(cached.active) ? cached.active : 'codex',
           providers: { ...defaultAiView.providers, ...cached.providers },
         }
@@ -363,6 +404,8 @@ function App() {
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [selectedProposals, setSelectedProposals] = useState<string[]>([]);
+  const [repairs, setRepairs] = useState<RepairOutcome[]>();
+  const [repairNotes, setRepairNotes] = useState<Record<string, string>>({});
   const [trace, setTrace] = useState<string[]>([]);
   const [thread, setThread] = useState<string>();
   const [prompt, setPrompt] = useState('');
@@ -374,7 +417,7 @@ function App() {
   const [secret, setSecret] = useState('');
   const [profileName, setProfileName] = useState('');
   const [gatewayPort, setGatewayPort] = useState(3050);
-  const [changes, setChanges] = useState<{ path: string; change: 'add' | 'remove' | 'update' }[]>([]);
+  const [preview, setPreview] = useState<SyncPreview>();
   const [pending, setPending] = useState<{ text: string; action: () => void }>();
 
   useEffect(() => {
@@ -385,8 +428,8 @@ function App() {
   const reload = async () => {
     const [nextView, nextProposals, nextAi] = await Promise.all([
       api<View>('view'),
-      api<Proposal[]>('proposals').catch(() => []),
-      api<AiView>('ai').catch(() => defaultAiView),
+      api<Proposal[]>('proposals'),
+      api<AiView>('ai'),
     ]);
     setData(nextView);
     setProposals(nextProposals);
@@ -412,13 +455,14 @@ function App() {
         target.blur();
         return;
       }
-      if (classification) setClassification(undefined);
+      if (repairs) setRepairs(undefined);
+      else if (classification) setClassification(undefined);
       else if (pending) setPending(undefined);
       else setPanel(undefined);
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [pending, modelMenuOpen, classification]);
+  }, [pending, modelMenuOpen, classification, repairs]);
 
   useEffect(() => {
     if (!modelMenuOpen) return;
@@ -469,18 +513,23 @@ function App() {
     if (!text.trim()) return;
     setPanel('assistant');
     setTrace([]);
+    const baseLabel = 'AI 助理正在分析资产';
     await work(
-      'AI 助理正在分析资产',
+      baseLabel,
       async () => {
         await streamApi('assistant', { prompt: text, threadId: thread, locale: document.documentElement.lang || 'zh-CN' }, async (event, output) => {
-          if (event === 'trace') setTrace(items => [...items.slice(-99), output]);
+          if (event === 'trace') {
+            setTrace(items => [...items.slice(-99), output]);
+            setBusy(`${baseLabel} · ${String(output).slice(0, 48)}`);
+          }
           if (event === 'result') {
             setThread(output.threadId);
-            setProposals(await api('proposals'));
+            await reload();
+            setSelectedProposals([]);
+            setMessage(output.proposals.length ? `分析已完成，新增 ${output.proposals.length} 条提案待审阅` : '分析已完成，未生成新提案');
           }
         });
       },
-      '分析已完成，请审阅提案',
     );
   }
 
@@ -491,8 +540,8 @@ function App() {
   const inboxCount = items.filter(item => item.category === '新添加').length;
   const categories = [...new Set(items.map(item => item.category || '未分类'))].filter(name => name !== '新添加').sort();
   useEffect(() => {
-    if (category === '新添加' && data && !inboxCount) setCategory('');
-  }, [category, data, inboxCount]);
+    if (category && category !== '异常项' && data && !items.some(item => (item.category || '未分类') === category)) setCategory('');
+  }, [category, data]);
   async function showInbox() {
     await reload();
     setCategory('新添加');
@@ -541,28 +590,73 @@ function App() {
     setImportName(name.replace(/\.git$/, '').replace(/[^a-zA-Z0-9_-]/g, '-'));
   };
 
+  function reportRepairs(completed: number, unchanged: string[], failures: Record<string, string>) {
+    const entries = Object.entries(failures);
+    setRepairNotes(failures);
+    const reasons = entries.map(([id, reason]) => {
+      const proposal = proposals.find(item => item.id === id);
+      const target = proposal?.targets.join('、') || proposal?.headline;
+      return target ? `${target}：${reason}` : reason;
+    });
+    const feedback = repairMessage(completed, completed + unchanged.length + entries.length, unchanged, reasons[0]);
+    if (entries.length) setError(feedback);
+    else setMessage(feedback);
+  }
+
   async function fixWithAi(targetsToFix: Proposal[]) {
     if (!targetsToFix.length) return;
-    const summary = targetsToFix
-      .map((p, idx) => `${idx + 1}. [${p.targets.join(', ')}] ${p.headline}\n   建议方向：${p.recommendedAction}${p.evidence ? '\n   已有依据：' + p.evidence.slice(0, 400) : ''}`)
-      .join('\n');
-    const fixPrompt =
-      '请使用你的内置工具（check_path 查本机路径、probe_mcp 实测验活、read_skill 读文档、web_search/fetch_url 联网查证）逐一排查并解决以下我勾选的问题。' +
-      '不要只给 risk_warning 警告：请尽量产出可直接点「采纳」的可执行修复提案（fix_config / import_asset / deduplicate_merge / remove_asset）：\n\n' +
-      summary;
-    setSelectedProposals([]);
-    await analyze(fixPrompt);
+    if (targetsToFix.length > 30) { setError('每次最多修复 30 条问题'); return; }
+    setTrace([]);
+    await work('准备修复方案', async () => {
+      await streamApi('repair', { ids: targetsToFix.map(p => p.id) }, (event, output) => {
+        if (event === 'trace') {
+          setTrace(items => [...items.slice(-99), output]);
+          setBusy(`正在查证选中问题 · ${String(output).slice(0, 48)}`);
+        }
+        if (event === 'result') {
+          const results: RepairOutcome[] = output;
+          if (results.some(r => 'ticket' in r)) { setRepairNotes({}); setRepairs(results); }
+          else reportRepairs(0, [], Object.fromEntries(results.flatMap(r => 'reason' in r ? [[r.id, r.reason]] : [])));
+        }
+      });
+    });
+  }
+
+  async function applyRepairs(plans: RepairPlan[]) {
+    const failures: Record<string, string> = Object.fromEntries((repairs ?? []).flatMap(r => 'reason' in r ? [[r.id, r.reason]] : []));
+    const unchanged: string[] = [];
+    setRepairs(undefined);
+    await work('执行修复', async () => {
+      let completed = 0;
+      for (const [index, plan] of plans.entries()) {
+        setBusy(`正在验证并修复 ${index + 1}/${plans.length}`);
+        try {
+          const result = await api<{ applied: number; alreadyDisabled?: string[] }>('repair/apply', { ticket: plan.ticket });
+          if (!result.applied && result.alreadyDisabled?.length) {
+            unchanged.push(result.alreadyDisabled.join('、'));
+            continue;
+          }
+          if (result.applied !== 1) throw Error('方案未应用，请刷新后重试');
+          completed++;
+        } catch (error) {
+          failures[plan.id] = (error as Error).message;
+        }
+      }
+      await reload();
+      setSelectedProposals([]);
+      reportRepairs(completed, unchanged, failures);
+    });
   }
 
   async function handleDecision(ids: string[], mode: 'ignore' | 'apply' | 'low', successText: string) {
     await work(
       mode === 'ignore' ? '关闭提案' : '执行提案',
       async () => {
-        const result = await api<{ warnings?: string[] }>('decision', { ids, mode });
+        const result = await api<{ applied: number; warnings?: string[] }>('decision', { ids, mode });
         if (result.warnings?.length) setWarnings(result.warnings);
         await reload();
+        setMessage(result.applied ? successText : '没有可处理的提案，列表已刷新');
       },
-      successText,
     );
   }
 
@@ -850,8 +944,8 @@ function App() {
               disabled={locked}
               onClick={() => {
                 setPanel('check');
-                setChanges([]);
-                void work('生成同步预览', async () => setChanges((await api('check')).changes));
+                setPreview(undefined);
+                void work('生成同步预览', async () => setPreview(await api<SyncPreview>('check')));
               }}
             >
               <Eye size={14} />
@@ -1211,6 +1305,14 @@ function App() {
                     </div>
                   </form>
 
+                  {Object.keys(repairNotes).length > 1 && (
+                    <details className="evidence" open>
+                      <summary>本次修复未完成的原因</summary>
+                      {proposals.filter(item => repairNotes[item.id]).map(item => (
+                        <p key={item.id}><strong>{item.targets.join('、') || item.headline}</strong>：{repairNotes[item.id]}</p>
+                      ))}
+                    </details>
+                  )}
                   {proposals.length > 0 && (
                     <div className="batch-bar">
                       <span>
@@ -1238,7 +1340,7 @@ function App() {
                             onClick={() => void handleDecision([], 'low', '已批量应用所有低风险提案')}
                           >
                             <Check size={14} />
-                            <span>全部采纳</span>
+                            <span>采纳全部低风险提案</span>
                           </button>
                         )}
                         <button
@@ -1257,13 +1359,14 @@ function App() {
                     </div>
                   )}
 
-                  {proposals.map(item => {
+                  {[...proposals].reverse().map(item => {
                     const checked = selectedProposals.includes(item.id);
                     return (
                       <article className={'card proposal ' + item.riskLevel} key={item.id}>
                         <div className="proposal-meta">
-                          <input
+                          {canRepair(item) && <input
                             type="checkbox"
+                            disabled={locked}
                             className="proposal-check"
                             aria-label={'勾选 ' + item.headline}
                             checked={checked}
@@ -1272,7 +1375,7 @@ function App() {
                                 e.target.checked ? [...new Set([...prev, item.id])] : prev.filter(x => x !== item.id),
                               )
                             }
-                          />
+                          />}
                           <span className={'risk-badge ' + item.riskLevel}>{riskNames[item.riskLevel]}</span>
                           <span className="action-tag">{actionNames[item.action] ?? item.action}</span>
                           {item.targets.map(target => (
@@ -1283,6 +1386,13 @@ function App() {
                         </div>
                         <h3>{item.headline}</h3>
                         <p>{item.recommendedAction}</p>
+                        {repairNotes[item.id] && <p className="repair-note">未修复：{repairNotes[item.id]}</p>}
+                        {item.action !== 'risk_warning' && (
+                          <details className="evidence" open={item.riskLevel === 'high'}>
+                            <summary>查看实际变更</summary>
+                            <pre className="install-config">{JSON.stringify(item.patch, null, 2)}</pre>
+                          </details>
+                        )}
                         {item.evidence && (
                           <details className="evidence">
                             <summary>查看诊断依据</summary>
@@ -1290,7 +1400,7 @@ function App() {
                           </details>
                         )}
                         <div className="buttons">
-                          {item.action !== 'risk_warning' ? (
+                          {item.action !== 'risk_warning' && (
                             <button
                               disabled={locked}
                               className="primary"
@@ -1303,14 +1413,15 @@ function App() {
                               <Check size={14} />
                               <span>采纳</span>
                             </button>
-                          ) : (
+                          )}
+                          {canRepair(item) && (
                             <button
                               disabled={locked}
                               className="ai-btn"
                               onClick={() => void fixWithAi([item])}
                             >
                               <Wrench size={13} />
-                              <span>让 AI 查证并修复</span>
+                              <span>{item.action === 'risk_warning' ? '让 AI 查证并修复' : '验证并修复'}</span>
                             </button>
                           )}
                           <button disabled={locked} onClick={() => void handleDecision([item.id], 'ignore', '已忽略提案')}>
@@ -1347,6 +1458,7 @@ function App() {
                           providers: aiDraft.providers,
                           apiKey: aiKeyInput || undefined,
                         });
+                        setThread(undefined);
                         setAi(saved);
                         setAiDraft(saved);
                         setAiKeyInputs(prev => ({ ...prev, [aiDraft.active]: '' }));
@@ -1465,12 +1577,8 @@ function App() {
                               void work(
                                 '清除密钥',
                                 async () => {
-                                  const saved = await api<AiView>('ai', {
-                                    active: aiDraft.active,
-                                    webEnabled: aiDraft.webEnabled,
-                                    providers: aiDraft.providers,
-                                    clearKey: true,
-                                  });
+                                  const saved = await api<AiView>('ai/clear-key', { protocol: draftProto });
+                                  setTestResult(undefined);
                                   setAi(saved);
                                   setAiDraft(prev => ({ ...prev, hasKey: saved.hasKey }));
                                   setAiKeyInputs(prev => ({ ...prev, [draftProto]: '' }));
@@ -1626,13 +1734,13 @@ function App() {
                         void work('测试 AI 连接', async () => {
                           setTestResult(undefined);
                           try {
-                            const res = await api<{ ok: boolean; latencyMs: number; detail: string }>('ai/test', {
+                            const res = await api<{ ok: boolean; configOnly?: boolean; latencyMs: number; detail: string }>('ai/test', {
                               protocol: draftProto,
                               baseUrl: draftProvider.baseUrl,
                               model: draftProvider.model,
                               apiKey: aiKeyInput || undefined,
                             });
-                            setTestResult({ ok: true, text: `连接成功 (${res.latencyMs}ms) · ${res.detail}` });
+                            setTestResult({ ok: res.ok, text: res.configOnly ? res.detail : `连接成功 (${res.latencyMs}ms) · ${res.detail}` });
                           } catch (e) {
                             setTestResult({ ok: false, text: (e as Error).message });
                             throw e;
@@ -1641,7 +1749,7 @@ function App() {
                       }
                     >
                       <Zap size={14} />
-                      <span>测试连接</span>
+                      <span>{draftProto === 'codex' ? '检查配置' : '测试连接'}</span>
                     </button>
                     {isAiModified && (
                       <button type="button" disabled={locked} onClick={resetAiDraft}>
@@ -1791,6 +1899,8 @@ function App() {
                                 '回滚快照',
                                 async () => {
                                   await api('rollback', { id: entry.id });
+                                  setThread(undefined);
+                                  setWarnings([]);
                                   await reload();
                                   setHistory(await api('history'));
                                 },
@@ -1871,9 +1981,11 @@ function App() {
 
               {panel === 'check' && (
                 <>
-                  {changes.length ? (
+                  {!preview ? (
+                    <p>{busy ? '正在检查客户端配置…' : '预览未完成，请处理错误后重试。'}</p>
+                  ) : preview.changes.length ? (
                     <ul className="changes-list">
-                      {changes.map(change => (
+                      {preview.changes.map(change => (
                         <li className="change-item" key={change.path}>
                           <span className={'diff-tag ' + change.change}>
                             {{ add: '新增', remove: '移除', update: '更新' }[change.change]}
@@ -1888,14 +2000,15 @@ function App() {
                   <div className="buttons">
                     <button
                       className="primary"
-                      disabled={locked || !changes.length}
+                      disabled={locked || !preview?.changes.length}
                       onClick={() =>
                         void work(
                           '同步资产',
                           async () => {
-                            await api('sync', {});
+                            if (!preview) throw Error('请重新预览');
+                            setPreview(undefined);
+                            await api('sync', { planId: preview.planId });
                             await reload();
-                            setChanges([]);
                             setPanel(undefined);
                           },
                           '同步已完成',
@@ -1930,6 +2043,7 @@ function App() {
           </section>
         </div>
       )}
+      {repairs && <RepairDialog results={repairs} proposals={proposals} cancel={() => setRepairs(undefined)} apply={plans => void applyRepairs(plans)} />}
       {pending && (
         <div
           className="overlay confirm"

@@ -8,7 +8,7 @@ import { basename, join, resolve } from 'node:path';
 import { simpleGit } from 'simple-git';
 import { z } from 'zod';
 import { defaults, decode, object, parseConfig } from './adapters.js';
-import { gatewayState, installMcp, migrateLegacySkills, render, skillMeta, secretFile, syncPlan, vault } from './core.js';
+import { gatewayState, installMcp, keyOf, render, skillMeta, secretFile, syncPlan, vault } from './core.js';
 import { asset, definition, newAssetMetadata, id, type Definition, type Mcp } from './schema.js';
 import { capture, digest, dirs, file, inside, json, notes, type Change, Store } from './storage.js';
 
@@ -94,6 +94,7 @@ export async function checkMcp(store: Store, name: string) {
     const state = await store.state();
     const current = state.mcps.find(item => item.id === name);
     if (!current || digest(current.definition) !== digest(first.definition)) throw Error('探测期间 MCP 配置已更改');
+    if (compiled && digest(render(current.definition, await vault(store))) !== digest(compiled)) throw Error('探测期间 MCP 凭据已更改');
     current.health = result;
     await store.commit('MCP 探测 ' + name, await store.registryChanges(state));
   });
@@ -210,7 +211,8 @@ export async function stageSkill(store: Store, name: string, url: string, direct
     const scope = await realpath(resolve(root, ...sub));
     if (!inside(root, scope) || !inside(scope, source)) throw Error('Skill 路径超出预览目录');
     await skillMeta(source, name);
-    const change = await store.change(join(store.skills, name), await capture(source));
+    const change = await store.change(join(store.skills, name), await capture(source, { checkout: true }));
+    if (change.after.kind !== 'tree') throw Error('Skill 目录不存在或已改变');
     if (change.before.kind !== 'missing') throw Error('资产库已存在该 Skill');
     return change;
   });
@@ -221,9 +223,15 @@ export async function importSkill(store: Store, name: string, url: string, direc
   return store.locked(async () => {
     const state = await store.state();
     if (state.skills.some(item => item.id.toLowerCase() === name.toLowerCase())) throw Error('已有同名 Skill');
-    const record = asset.parse({ ...newAssetMetadata(metadata.summary), id: name, name: metadata.name ?? name, source: url, sourceCommit: commit, sourceDirectory: directory, enabled: agents });
+    const available = await store.adapters();
+    const destinations = agents.map(id => {
+      const agent = available.find(item => item.id === id || item.alias === id);
+      if (!agent) throw Error('导入目标包含未知客户端');
+      return agent.id;
+    });
+    const record = asset.parse({ ...newAssetMetadata(metadata.summary), id: name, name: metadata.name ?? name, source: url, sourceCommit: commit, sourceDirectory: directory, enabled: [...new Set(destinations)] });
     state.skills.push(record);
-    const changes = agents.length ? await syncPlan(store, state, undefined, [staged]) : [];
+    const changes = agents.length ? await syncPlan(store, state, { keys: new Set([keyOf('skill', name)]) }, [staged]) : [];
     return store.commit('导入 Skill ' + name, [staged, ...changes, ...await store.registryChanges(state)]);
   });
 }
@@ -257,7 +265,6 @@ export async function importMcp(store: Store, name: string, config: unknown, met
 }
 
 export async function view(store: Store) {
-  await migrateLegacySkills(store);
   const [state, agents, values, gateway] = await Promise.all([store.state(), store.adapters(), vault(store), gatewayState(store)]);
   return { skills: state.skills.map(({ owned, ...item }) => ({ ...item,
     enabled: [...new Set([...item.enabled, ...agents.filter(agent => agent.direct && !item.addedAt && !owned[agent.id]).map(agent => agent.id)])],

@@ -976,6 +976,8 @@ button.switch[aria-checked="true"] span {
   animation: toastIn 0.2s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+.toast > span { overflow-wrap: anywhere; max-height: 32vh; overflow-y: auto; }
+
 .toast.ok {
   border-color: rgba(16, 185, 129, 0.45);
 }
@@ -1592,6 +1594,23 @@ button.combo-option.selected {
   gap: 14px;
   box-shadow: var(--shadow-lg);
 }
+
+.confirm .repair-review {
+  width: min(100%, 600px);
+  max-height: 88vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.repair-item {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.proposal .repair-note { color: var(--warning-fg); }
 
 .confirm-head {
   display: flex;

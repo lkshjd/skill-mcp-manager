@@ -41,10 +41,13 @@ test('trending extracts ranked entries and caches both inputs', async t => {
 test('reviewed MCP stores credentials encrypted, stays disabled, and supports classification and rollback', async t => {
   const home = await mkdtemp(join(tmpdir(), 'smm-discovery-'));
   const previous = process.env.SMM_HOME;
+  const root = process.env.SMM_ROOT;
+  delete process.env.SMM_ROOT;
   process.env.SMM_HOME = home;
   t.after(async () => {
     if (previous === undefined) delete process.env.SMM_HOME;
     else process.env.SMM_HOME = previous;
+    if (root !== undefined) process.env.SMM_ROOT = root;
     await rm(home, { recursive: true, force: true });
   });
   const store = new Store();
