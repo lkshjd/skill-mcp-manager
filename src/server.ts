@@ -11,7 +11,7 @@ import { z } from 'zod';
 import { checkMcp, fetchPreview, importMcp, importSkill, parseImport, view } from './actions.js';
 import { aiProtocol, clearAiKey, fetchProviderModels, probeAiInput, publicAiView, readAiConfig, saveAiConfig, saveAiInput, testAiConnection } from './ai.js';
 import { decide, prepareRepairs, proposals, runAssistant, type RepairReview } from './assistant.js';
-import { gatewayMode, profile, removeAsset, scan, secretNames, sync, toggle, updateSecret } from './core.js';
+import { adoptClient, gatewayMode, profile, removeAsset, scan, secretNames, skillContent, sync, toggle, updateSecret } from './core.js';
 import { catalogQuery, trendingCatalog, type DiscoveryCandidate } from './catalog.js';
 import { assignCategories, categoryAssignment, classifyInbox, discover, installReviewed, prepareInstall, type InstallReview } from './discovery.js';
 import { id } from './schema.js';
@@ -46,6 +46,7 @@ export async function ui(store: Store, port: number, browser: boolean) {
   app.use('/api/*', bodyLimit({ maxSize: 64 * 1024 }));
   app.onError((error, c) => c.json({ error: error.message }, 400));
   app.get('/api/view', async c => c.json(await view(store)));
+  app.get('/api/skills/:id/content', async c => c.json({ markdown: await skillContent(store, c.req.param('id')) }));
   app.get('/api/ai', async c => c.json(await publicAiView(store)));
   app.post('/api/ai', async c => c.json(await saveAiConfig(store, saveAiInput.parse(await c.req.json()))));
   app.post('/api/ai/clear-key', async c => c.json(await clearAiKey(store, aiProtocol.parse((await c.req.json()).protocol))));
@@ -54,6 +55,10 @@ export async function ui(store: Store, port: number, browser: boolean) {
   app.get('/api/history', async c => c.json((await store.history()).map(({ id, label, createdAt }) => ({ id, label, createdAt }))));
   app.get('/api/proposals', async c => c.json(await proposals(store)));
   app.get('/api/check', async c => c.json(await sync(store, true)));
+  app.post('/api/mcp/adopt', async c => {
+    const input = z.object({ name: id, agent: id, version: z.string().regex(/^[a-f0-9]{64}$/) }).parse(await c.req.json());
+    return c.json(await adoptClient(store, input.name, input.agent, input.version));
+  });
   app.post('/api/scan', async c => c.json(await scan(store)));
   app.post('/api/sync', async c => {
     const { planId } = z.object({ planId: z.string().length(64) }).parse(await c.req.json());

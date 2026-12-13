@@ -1,6 +1,9 @@
 export async function requestError(name: string, response: Response) {
   const detail = await response.json().catch(() => null);
   if (detail?.error) return Error(detail.error);
+  if (response.status === 404 && name.startsWith('skills/')) {
+    return Error('当前后台没有 Skill 阅读接口，请重启管理器服务后刷新页面。');
+  }
   if (response.status === 404 && (name === 'repair' || name === 'repair/apply')) {
     return Error('当前后台没有 AI 修复接口（404）。请重启 Skill & MCP 管理器服务，再刷新页面。');
   }

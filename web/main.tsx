@@ -38,6 +38,8 @@ import {
 } from 'lucide-react';
 import './style.css';
 
+const SkillReader = React.lazy(() => import('./skill-reader'));
+
 type Asset = {
   id: string;
   name: string;
@@ -47,10 +49,20 @@ type Asset = {
   addedAt?: string;
   tags?: string[];
   enabled: string[];
+  independent?: string[];
   health?: { status: 'healthy' | 'failed'; tools?: string[]; error?: string };
 };
 
+type ClientDifference = {
+  name: string; agent: string; label: string; managed: boolean; enabled: boolean; fields: string[]; version: string;
+};
+const fieldLabels: Record<string, string> = {
+  transport: '连接方式', command: '启动命令', args: '启动参数', cwd: '工作目录', env: '环境变量',
+  url: '服务地址', headers: '请求头', enabled: '启用状态',
+};
+
 type View = {
+  differences?: ClientDifference[];
   agents: { id: string; label: string; skillToggle: boolean }[];
   skills: Asset[];
   mcps: Asset[];
@@ -396,7 +408,8 @@ function App() {
   const [importTab, setImportTab] = useState<'discover' | 'paste'>('discover');
   const [classification, setClassification] = useState<{ kind: 'skill' | 'mcp'; id: string; category: string }[]>();
   const [filter, setFilter] = useState('');
-  const [panel, setPanel] = useState<'assistant' | 'ai' | 'import' | 'history' | 'vault' | 'check'>();
+  const [reading, setReading] = useState<Asset>();
+  const [panel, setPanel] = useState<'assistant' | 'ai' | 'import' | 'history' | 'vault' | 'check' | 'reader'>();
   const [busy, setBusy] = useState('');
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
@@ -531,6 +544,18 @@ function App() {
         });
       },
     );
+  }
+
+  function reviewClient(diff: ClientDifference) {
+    const fields = diff.fields.map(key => fieldLabels[key] ?? key).join('、') || '客户端特有选项或配置格式';
+    setPending({
+      text: `${diff.label} 的 ${diff.name} ${diff.managed ? '已在外部修改' : '尚未接管'}。与管理器记录不同的项：${fields}。采用本机配置（${diff.enabled ? '已启用' : '已停用'}）？仅更新该客户端的管理记录，不改写配置文件。取消则保持现状。`,
+      action: () => void work('采用本机配置', async () => {
+        await api('mcp/adopt', { name: diff.name, agent: diff.agent, version: diff.version });
+        setWarnings(prev => prev.filter(line => !line.startsWith(`${diff.label} MCP 配置冲突：${diff.name}，`)));
+        await reload();
+      }, `已保留 ${diff.label} 的 ${diff.name} 配置`),
+    });
   }
 
   const items = [
@@ -698,8 +723,25 @@ function App() {
     import: { title: '导入资产', icon: <Upload size={17} /> },
     history: { title: '时光机快照', icon: <HistoryIcon size={17} /> },
     vault: { title: '凭据库', icon: <KeyRound size={17} /> },
+    reader: { title: 'Skill 内容', icon: <BookOpen size={17} /> },
     check: { title: '同步预览', icon: <Eye size={17} /> },
   };
+
+  // A running server can serve a rebuilt UI while still using the previous registry schema.
+  // Do not allow that server to save a registry without per-client configuration.
+  if (!data || !Array.isArray(data.differences)) {
+    const loading = !data && !error;
+    return (
+      <main className="empty" role={loading ? 'status' : 'alert'}>
+        <div className="empty-icon">{loading ? <RefreshCw className="spin" /> : <AlertTriangle />}</div>
+        <h2>{loading ? '正在读取资产…' : data ? '后台版本过旧，已暂停操作' : '无法读取资产'}</h2>
+        {!loading && <>
+          <p>{data ? `端口 ${window.location.port} 的后台不支持 MCP 独立配置。请重启管理器，并打开新服务打印的地址。` : error}</p>
+          <button onClick={() => window.location.reload()}>重新加载</button>
+        </>}
+      </main>
+    );
+  }
 
   return (
     <div className="app">
@@ -1003,7 +1045,7 @@ function App() {
                 <thead>
                   <tr>
                     <th scope="col">资产</th>
-                    <th scope="col">状态</th>
+                    <th scope="col">内容 / 状态</th>
                     {data?.agents.map(agent => (
                       <th scope="col" key={agent.id}>
                         {agent.label}
@@ -1023,6 +1065,14 @@ function App() {
                           <div className="asset-body">
                             <div className="asset-title-row">
                               <strong>{item.name}</strong>
+                              {!!item.independent?.length && <span className="tag-pill cat" title="探测与 AI 配置修复针对默认配置，不覆盖独立配置">
+                                独立配置：{item.independent.map(id => data?.agents.find(a => a.id === id)?.label ?? id).join('、')}
+                              </span>}
+                              {item.kind === 'mcp' && data?.differences?.filter(d => d.name === item.id).map(diff => (
+                                <button key={diff.agent} className="health failed" disabled={locked} onClick={() => reviewClient(diff)}>
+                                  {diff.label} · {diff.managed ? '核对差异' : '待接管'}
+                                </button>
+                              ))}
                               {item.category && <span className="tag-pill cat">{item.category}</span>}
                               {(item.tags ?? []).slice(0, 2).map(tag => (
                                 <span className="tag-pill" key={tag}>
@@ -1038,7 +1088,12 @@ function App() {
                       </td>
                       <td>
                         {item.kind === 'skill' ? (
-                          <span className="static-pill">静态</span>
+                          <button className="health" aria-label={'查看内容：' + item.name} onClick={() => {
+                            setReading(item);
+                            setPanel('reader');
+                          }}>
+                            <Eye size={13} /> 查看内容
+                          </button>
                         ) : (
                           <button
                             className={'health ' + (item.health?.status ?? '')}
@@ -1071,17 +1126,19 @@ function App() {
                           </button>
                         )}
                       </td>
-                      {data?.agents.map(agent => (
-                        <td key={agent.id}>
+                      {data?.agents.map(agent => {
+                        const diff = item.kind === 'mcp' ? data.differences?.find(d => d.name === item.id && d.agent === agent.id) : undefined;
+                        return <td key={agent.id}>
                           <button
                             type="button"
                             role="switch"
                             aria-label={`${item.name} · ${agent.label}`}
-                            aria-checked={item.enabled.includes(agent.id)}
-                            title={item.kind === 'skill' && !agent.skillToggle ? '直接读取 ~/.agents/skills 共享目录' : undefined}
+                            aria-checked={diff?.enabled ?? item.enabled.includes(agent.id)}
+                            title={diff ? '先核对本机配置，再切换启用状态' : item.kind === 'skill' && !agent.skillToggle ? '直接读取 ~/.agents/skills 共享目录' : undefined}
                             className="switch"
                             disabled={locked || (item.kind === 'skill' && !agent.skillToggle)}
                             onClick={() => {
+                              if (diff) return reviewClient(diff);
                               void work(
                                 '同步 ' + item.name,
                                 async () => {
@@ -1099,8 +1156,8 @@ function App() {
                           >
                             <span />
                           </button>
-                        </td>
-                      ))}
+                        </td>;
+                      })}
                       <td>
                         {item.category === '新添加' && <button type="button" disabled={locked} title="归入正式分类" aria-label={`设置 ${item.name} 的分类`}
                           onClick={() => setClassification([{ kind: item.kind, id: item.id, category: '' }])}><Folder size={14} /></button>}
@@ -1241,7 +1298,7 @@ function App() {
             setPanel(undefined);
           }}
         >
-          <section className="drawer" role="dialog" aria-modal="true" aria-label={drawerHeader[panel].title} onClick={e => e.stopPropagation()}>
+          <section className={panel === 'reader' ? 'drawer reader' : 'drawer'} role="dialog" aria-modal="true" aria-label={drawerHeader[panel].title} onClick={e => e.stopPropagation()}>
             <header>
               <div className="drawer-title">
                 {drawerHeader[panel].icon}
@@ -1253,6 +1310,11 @@ function App() {
               </button>
             </header>
             <div className="drawer-body">
+              {panel === 'reader' && reading && (
+                <React.Suspense fallback={<p>正在打开阅读器…</p>}>
+                  <SkillReader key={reading.id} skill={reading} />
+                </React.Suspense>
+              )}
               {panel === 'assistant' && (
                 <>
                   <div className="ai-current-bar">

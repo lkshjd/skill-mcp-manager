@@ -6,7 +6,7 @@ import { once } from 'node:events';
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { importMcp, checkMcp, view } from '../src/actions.js';
-import { gatewayMode, profile, removeAsset, scan, sync, toggle, updateSecret, vault } from '../src/core.js';
+import { adoptClient, gatewayMode, profile, removeAsset, scan, skillContent, sync, toggle, updateSecret, vault } from '../src/core.js';
 import { executeAgentTool } from '../src/tools.js';
 import { assistantOutputSchema, decide, prepareAssistant, prepareRepairs, proposals, runAssistant } from '../src/assistant.js';
 import {
@@ -22,7 +22,7 @@ import {
   saveAiConfig,
   testAiConnection,
 } from '../src/ai.js';
-import { patchConfig } from '../src/adapters.js';
+import { parseConfig, patchConfig } from '../src/adapters.js';
 import { Store } from '../src/storage.js';
 import { repairMessage, requestError } from '../web/api.js';
 
@@ -867,4 +867,83 @@ test('scan can recover missing canonical Skill from an unchanged copy without di
   assert.equal(await readFile(local, 'utf8'), '# important');
   assert.match((await scan(store)).warnings.join(' '), /恢复 Skill/);
   assert.equal(await readFile(join(canonical, 'SKILL.md'), 'utf8'), '# important');
+});
+
+test('Skill reader returns current, untruncated local source only for registered skills', async t => {
+  const store = await isolated(t);
+  const path = join(store.skills, 'manual', 'SKILL.md');
+  const markdown = '\uFEFF---\r\nname: Another name\r\n---\r\n# 使用说明\r\n' + 'abc'.repeat(15000) + '\n<example>';
+  await put(path, markdown);
+  await assert.rejects(skillContent(store, 'manual'), /未找到/);
+  await scan(store);
+  const state = await store.state();
+  assert.equal(await skillContent(store, 'manual'), markdown);
+  assert.deepEqual(await store.state(), state);
+  assert.equal(await readFile(path, 'utf8'), markdown);
+  await assert.rejects(skillContent(store, '../manual'));
+  await put(path, '---\ninvalid: [\n---\n更新后的正文');
+  assert.match(await skillContent(store, 'manual'), /更新后的正文/);
+  await put(path, 'a'.repeat(2 * 1024 * 1024 + 1));
+  await assert.rejects(skillContent(store, 'manual'), /2 MB/);
+  await rm(path);
+  await assert.rejects(skillContent(store, 'manual'), /找不到 SKILL.md/);
+  await mkdir(path);
+  await assert.rejects(skillContent(store, 'manual'), /普通文件/);
+});
+
+test('same MCP keeps client-specific commands, credentials and native options through toggles and gateway', async t => {
+  const store = await isolated(t);
+  const claude = join(store.home, '.claude.json');
+  const codex = join(store.home, '.codex', 'config.toml');
+  const original = JSON.stringify({ mcpServers: { graph: { command: 'cmd', args: ['/c', 'graph'] } } });
+  const local = '# local\n[mcp_servers.graph]\ncommand = "node.exe"\nargs = ["graph.js", "--mcp"]\nstartup_timeout_sec = 60\n[mcp_servers.graph.env]\nTOKEN = "private-client-value"\n';
+  await put(claude, original);
+  await scan(store);
+  await put(codex, local);
+  const before = await view(store);
+  assert.deepEqual(before.differences[0].fields.sort(), ['args', 'command', 'enabled', 'env']);
+  assert.equal(before.differences[0].managed, false);
+  assert.doesNotMatch(JSON.stringify(before), /private-client-value/);
+  await scan(store);
+  assert.deepEqual((await view(store)).differences, []);
+  const record = (await store.state()).mcps[0];
+  assert.deepEqual(record.enabled.sort(), ['claude', 'codex']);
+  assert.deepEqual(Object.keys(record.overrides), ['codex']);
+  assert.deepEqual((await sync(store, true)).changes, []);
+  assert.equal(await readFile(codex, 'utf8'), local);
+  await toggle(store, 'mcp', 'graph', 'codex', false);
+  assert.doesNotMatch(await readFile(codex, 'utf8'), /node.exe/);
+  assert.doesNotMatch(JSON.stringify(await store.state()), /private-client-value/);
+  assert.doesNotMatch(JSON.stringify(await view(store)), /private-client-value|suspended|graph\.js/);
+  await scan(store);
+  await toggle(store, 'mcp', 'graph', 'codex', true);
+  assert.deepEqual(parseConfig('toml', await readFile(codex, 'utf8')), parseConfig('toml', local));
+  assert.equal(await readFile(claude, 'utf8'), original);
+  await gatewayMode(store, 3050);
+  const servers = JSON.parse(await readFile(store.gatewayConfig, 'utf8')).mcpServers;
+  assert.deepEqual(servers.graph.tags, ['smm-claude']);
+  assert.deepEqual(servers['graph--smm-codex'].tags, ['smm-codex']);
+  assert.equal(servers['graph--smm-codex'].command, 'node.exe');
+  await gatewayMode(store);
+  assert.deepEqual(parseConfig('toml', await readFile(codex, 'utf8')), parseConfig('toml', local));
+  assert.deepEqual((await sync(store, true)).changes, []);
+});
+
+test('explicit adoption rejects stale review and only updates the selected client', async t => {
+  const store = await isolated(t);
+  await writeServers(store, { graph: { command: 'original' } });
+  await scan(store);
+  await toggle(store, 'mcp', 'graph', 'codex', true);
+  await writeServers(store, { graph: { command: 'changed' } });
+  const [diff] = (await view(store)).differences;
+  assert.equal(diff.managed, true);
+  await writeServers(store, { graph: { command: 'newer', enabled: false } });
+  await assert.rejects(adoptClient(store, 'graph', 'cursor', diff.version), /重新确认/);
+  const [next] = (await view(store)).differences;
+  await adoptClient(store, 'graph', 'cursor', next.version);
+  const record = (await store.state()).mcps[0];
+  assert.deepEqual(record.enabled, ['codex']);
+  assert.equal(record.overrides.cursor.transport === 'stdio' && record.overrides.cursor.command, 'newer');
+  assert.equal(record.definition.transport === 'stdio' && record.definition.command, 'original');
+  assert.deepEqual((await sync(store, true)).changes, []);
 });

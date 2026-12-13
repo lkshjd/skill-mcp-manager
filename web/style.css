@@ -815,16 +815,6 @@ tbody tr:hover td {
   line-height: 1.45;
 }
 
-.static-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 8px;
-  border-radius: var(--radius-full);
-  font-size: 11px;
-  color: var(--fg-muted);
-  background: var(--bg-subtle);
-}
-
 button.health {
   padding: 4px 9px;
   border-radius: var(--radius-full);
@@ -1692,3 +1682,39 @@ button.combo-option.selected {
 .nav.inbox-nav { background: var(--bg-subtle); font-weight: 650; }
 .nav.inbox-nav .nav-count { font-weight: 700; }
 .classification-review { max-height: 85vh; overflow: auto; }
+
+.drawer.reader { width: min(800px, 100vw); }
+.reader .drawer-body { min-height: 0; }
+.reader-meta { overflow-wrap: anywhere; }
+.reader-meta h2 { font-size: 18px; margin-bottom: 4px; }
+.reader-meta small { color: var(--fg-muted); font-family: var(--font-mono); }
+.reader-modes { display: flex; gap: 6px; }
+.reader-modes button[aria-pressed=true] {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.reader-page {
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: clamp(16px, 4vw, 30px);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  font-size: 15px;
+  line-height: 1.8;
+  user-select: text;
+}
+.reader-page :is(h1,h2,h3,h4) { margin: 1.4em 0 .6em; line-height: 1.4; }
+.reader-page h1 { font-size: 1.5em; }
+.reader-page h2 { font-size: 1.25em; }
+.reader-page p { margin: .8em 0; }
+.reader-page blockquote { margin: 1em 0; padding-left: 14px; border-left: 3px solid var(--accent-border); color: var(--fg-secondary); }
+.reader-page code, .reader-page pre { font: 13px/1.75 var(--font-mono); }
+.reader-page code { background: var(--bg-subtle); padding: 2px 4px; border-radius: 4px; }
+.reader-page pre { white-space: pre-wrap; tab-size: 2; }
+.reader-page pre:has(code) { background: var(--bg-subtle); padding: 14px; border-radius: 8px; }
+.reader-page table { min-width: 0; }
+.reader-page :is(th,td) { position: static; width: auto; min-width: 0; white-space: normal; text-align: left; font-size: 13px; padding: 8px; }
+.reader-page > :first-child { margin-top: 0; }
+.reader-page > :last-child { margin-bottom: 0; }

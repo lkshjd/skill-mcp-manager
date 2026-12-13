@@ -32,7 +32,12 @@ export const asset = fields.extend({
   id, name: z.string(), description: z.string().default(''), source: z.string().optional(),
   enabled: z.array(id).default([]), owned: z.record(id, z.string()).default({}),
 });
-export const mcp = asset.extend({ definition, health: health.optional() });
+export const mcp = asset.extend({
+  definition, health: health.optional(),
+  overrides: z.record(id, definition).default({}),
+  // Encrypted native entries retained while disabled or routed through the gateway.
+  suspended: z.record(id, z.string()).default({}),
+});
 export const registry = z.object({
   skills: z.array(asset), mcps: z.array(mcp),
   profiles: z.array(z.object({ name: id, matrix: z.record(z.string(), z.array(id)) })),

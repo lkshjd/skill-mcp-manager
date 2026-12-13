@@ -8,7 +8,7 @@ import { basename, join, resolve } from 'node:path';
 import { simpleGit } from 'simple-git';
 import { z } from 'zod';
 import { defaults, decode, object, parseConfig } from './adapters.js';
-import { gatewayState, installMcp, keyOf, render, skillMeta, secretFile, syncPlan, vault } from './core.js';
+import { clientDifferences, gatewayState, installMcp, keyOf, render, skillMeta, secretFile, syncPlan, vault } from './core.js';
 import { asset, definition, newAssetMetadata, id, type Definition, type Mcp } from './schema.js';
 import { capture, digest, dirs, file, inside, json, notes, type Change, Store } from './storage.js';
 
@@ -117,9 +117,9 @@ export async function inspect(store: Store, names: string[]) {
 }
 
 export function publicMcp(item: Mcp) {
-  const { definition, owned: _owned, ...metadata } = item;
+  const { definition, owned: _owned, overrides, suspended: _saved, ...metadata } = item;
   return {
-    ...metadata, transport: definition.transport,
+    ...metadata, independent: Object.keys(overrides), transport: definition.transport,
     ...(definition.transport === 'stdio'
       ? { command: basename(definition.command.replaceAll('\\', '/')), argumentCount: definition.args.length, env: Object.keys(definition.env) }
       : { headers: Object.keys(definition.headers) }),
@@ -266,7 +266,8 @@ export async function importMcp(store: Store, name: string, config: unknown, met
 
 export async function view(store: Store) {
   const [state, agents, values, gateway] = await Promise.all([store.state(), store.adapters(), vault(store), gatewayState(store)]);
-  return { skills: state.skills.map(({ owned, ...item }) => ({ ...item,
+  const differences = gateway.port === undefined ? await clientDifferences(store, state, agents, values) : [];
+  return { differences, skills: state.skills.map(({ owned, ...item }) => ({ ...item,
     enabled: [...new Set([...item.enabled, ...agents.filter(agent => agent.direct && !item.addedAt && !owned[agent.id]).map(agent => agent.id)])],
   })), mcps: state.mcps.map(publicMcp), profiles: state.profiles.map(item => item.name),
     agents: agents.map(({ id, label, direct, style }) => ({ id, label, direct, skillToggle: !direct || style === 'codex' })),

@@ -5,7 +5,7 @@ import { parseEnv } from 'node:util';
 import matter from 'gray-matter';
 import { z } from 'zod';
 import { decode, defaults, encode, object, parseConfig, patchConfig, type Edit, type Obj } from './adapters.js';
-import { asset, definition, id, mcp, newAssetMetadata, type Adapter, type Definition, type State } from './schema.js';
+import { asset, definition, id, mcp, newAssetMetadata, type Adapter, type Definition, type Mcp, type State } from './schema.js';
 import { capture, data, digest, dirs, file, fingerprint, json, missing, notes, Store, type Change, type Entry } from './storage.js';
 
 const ref = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
@@ -31,6 +31,10 @@ export function secretNames(text: string) {
 
 export async function vault(store: Store) {
   const text = await notes(store.secrets) ?? '';
+  return readSecrets(store, text);
+}
+
+async function readSecrets(store: Store, text: string) {
   const marker = '# smm-encrypted-v1\n';
   if (!text.startsWith(marker)) return parseEnv(text) as Record<string, string>;
   const key = await readFile(join(store.private, 'vault.key'));
@@ -72,11 +76,29 @@ function redact(config: Definition, name: string, values: Record<string, string>
   return { ...config, url, headers: map(config.headers, 'HEADER_') };
 }
 
-export async function skillMeta(directory: string, key: string) {
+async function readSkillFile(directory: string) {
   const path = join(directory, 'SKILL.md');
   const stat = await lstat(path);
   if (!stat.isFile() || stat.size > 2 * 1024 * 1024) throw Error('SKILL.md 必须为小于 2 MB 的普通文件');
-  const body = await readFile(path, 'utf8');
+  return readFile(path, 'utf8');
+}
+
+export async function skillContent(store: Store, key: string) {
+  id.parse(key);
+  const skill = (await store.state()).skills.find(item => item.id === key);
+  if (!skill) throw Error('未找到该 Skill，请刷新资产列表');
+  try {
+    return await readSkillFile(join(store.skills, skill.id));
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') throw Error('资产库中找不到 SKILL.md，请检查 Skill 目录');
+    if (code === 'EACCES' || code === 'EPERM') throw Error('没有权限读取 SKILL.md');
+    throw error;
+  }
+}
+
+export async function skillMeta(directory: string, key: string) {
+  const body = await readSkillFile(directory);
   const firstLine = body.replace(/^\uFEFF/, '').split(/\r?\n/, 1)[0];
   if (firstLine.startsWith('---') && firstLine !== '---') throw Error('SKILL.md 仅支持 YAML Frontmatter');
   const { data, content } = matter(body, { language: 'yaml' });
@@ -172,6 +194,72 @@ function sameDefinition(left: Definition, right: Definition, values: Record<stri
   if (digest(left) === digest(right)) return true;
   try { return digest(render(left, values)) === digest(render(right, values)); }
   catch { return false; }
+}
+
+function clientDefinition(item: Mcp, agent: string) {
+  return Object.hasOwn(item.overrides, agent) ? item.overrides[agent] : item.definition;
+}
+
+function adoptEntry(record: Mcp, agent: Adapter, value: unknown, secured: Definition, values: Record<string, string>) {
+  const current = clientDefinition(record, agent.id);
+  if (!sameDefinition(current, secured, values)) {
+    if (sameDefinition(record.definition, secured, values)) delete record.overrides[agent.id];
+    else record.overrides[agent.id] = secured;
+    delete record.health;
+  }
+  delete record.suspended[agent.id];
+  record.owned[agent.id] = digest(value);
+  setEnabled(record, agent.id, object(value).enabled !== false);
+}
+
+function difference(record: Mcp, agent: Adapter, entry: unknown, values: Record<string, string>) {
+  const expected = clientDefinition(record, agent.id);
+  const local = decode(agent, entry);
+  let baseline: Definition;
+  try { baseline = render(expected, values); } catch { baseline = expected; }
+  const fields = Object.keys({ ...baseline, ...local }).filter(key =>
+    digest([object(baseline)[key]]) !== digest([object(local)[key]]));
+  const enabled = object(entry).enabled !== false;
+  if (enabled !== record.enabled.includes(agent.id)) fields.push('enabled');
+  return { name: record.id, agent: agent.id, label: agent.label, enabled, fields,
+    managed: !!(record.owned[agent.id] || record.suspended[agent.id]), version: digest([record, agent.id, entry]) };
+}
+
+// Compare only registered names. Never send arguments, credentials or native entries to the UI.
+export async function clientDifferences(store: Store, state: State, agents: Adapter[], values: Record<string, string>) {
+  const differences: ReturnType<typeof difference>[] = [];
+  for (const agent of agents) {
+    const config = await configFile(store, agent).catch(() => undefined);
+    if (!config) continue; // Scan reports unreadable files; never infer removal from a parse error.
+    for (const record of state.mcps) {
+      if (!Object.hasOwn(config.entries, record.id)) continue;
+      const entry = config.entries[record.id];
+      if (record.owned[agent.id] === digest(entry)) continue;
+      try { differences.push(difference(record, agent, entry, values)); }
+      catch { /* Unsupported entries remain protected by the sync guard. */ }
+    }
+  }
+  return differences;
+}
+
+export async function adoptClient(store: Store, name: string, agentId: string, version: string) {
+  return store.locked(async () => {
+    if ((await gatewayState(store)).port !== undefined) throw Error('请先切回原生模式');
+    const state = await store.state();
+    const record = state.mcps.find(item => item.id === name);
+    const agent = (await store.adapters()).find(item => item.id === agentId);
+    if (!record || !agent) throw Error('找不到资产或客户端');
+    const { entries } = await configFile(store, agent);
+    const entry = entries[name];
+    const values = await vault(store);
+    if (!entry || record.owned[agent.id] === digest(entry) || difference(record, agent, entry, values).version !== version) throw Error('配置已变化，请刷新后重新确认');
+    const before = digest(values);
+    const secured = redact(decode(agent, entry), name, values);
+    adoptEntry(record, agent, entry, secured, values);
+    const changes = await store.registryChanges(state);
+    if (before !== digest(values)) changes.push(await store.change(store.secrets, file(await secretFile(store, values))));
+    return { snapshot: await store.commit(`采用 ${agent.label} 本机配置：${name}`, changes) };
+  });
 }
 
 export async function scan(store: Store) {
@@ -283,18 +371,23 @@ export async function scan(store: Store) {
             const owned = record.owned[agent.id];
             const observed = digest(value);
             if (owned === observed) continue;
-            if (!sameDefinition(record.definition, secured, valuesForEntry)) {
-              if (!owned || Object.keys(record.owned).length !== 1 || gateway.port !== undefined) {
-                warnings.push(agent.label + ' 同名 MCP 配置冲突：' + name);
-                continue; // Keep the old fingerprint: sync must still reject this edit.
+            const current = clientDefinition(record, agent.id);
+            if (!sameDefinition(current, secured, valuesForEntry)) {
+              if (gateway.port !== undefined || record.suspended[agent.id] ||
+                  (owned && (Object.keys(record.owned).length > 1 || Object.keys(record.suspended).length))) {
+                warnings.push(`${agent.label} MCP 配置冲突：${name}，请核对客户端差异`);
+                continue;
               }
-              record.definition = secured;
-              delete record.health;
+              // Only a sole managed default can change the shared definition on rescan.
+              if (owned && !Object.keys(record.overrides).length) {
+                record.definition = secured;
+                delete record.health;
+              }
             }
-            if (digest(record.definition) === digest(secured)) Object.assign(values, valuesForEntry);
-            record.owned[agent.id] = observed;
-            setEnabled(record, agent.id, object(value).enabled !== false);
-            if (owned) warnings.push(`已更新 ${agent.label} 在外部变动的 MCP：${name}`);
+            adoptEntry(record, agent, value, secured, valuesForEntry);
+            if (digest(clientDefinition(record, agent.id)) === digest(secured)) Object.assign(values, valuesForEntry);
+            if (record.overrides[agent.id]) warnings.push(`已独立保留 ${agent.label} 的 MCP 配置：${name}`);
+            else if (owned) warnings.push(`已更新 ${agent.label} 在外部变动的 MCP：${name}`);
             mcps.set(name, record);
           } catch { warnings.push(agent.label + ' 无法识别 MCP：' + name); }
         }
@@ -322,7 +415,7 @@ const managedMcpFields = new Set(['type', 'command', 'args', 'env', 'environment
 
 type SyncScope = { keys: Set<string>; agent?: string; removing?: boolean };
 
-export async function syncPlan(store: Store, state: State, only?: SyncScope, staged: Change[] = [], mode?: { port?: number }) {
+export async function syncPlan(store: Store, state: State, only?: SyncScope, staged: Change[] = [], mode?: { port?: number }, previewOnly = false) {
   const changes: Change[] = [];
   const includeMcp = !only || [...only.keys].some(key => key.startsWith('mcp:'));
   const values = includeMcp ? await vault(store) : {};
@@ -427,26 +520,37 @@ export async function syncPlan(store: Store, state: State, only?: SyncScope, sta
       const exists = Object.hasOwn(config.entries, item.id);
       const existing = exists ? config.entries[item.id] : undefined;
       const enabled = item.enabled.includes(agent.id);
-      if (exists && item.owned[agent.id] !== digest(existing)) throw Error(agent.label + ' MCP 冲突：' + item.id);
+      if (exists && item.owned[agent.id] !== digest(existing)) throw Error(`${agent.label} MCP 冲突：${item.id}，请刷新并核对客户端差异，或重新扫描本机`);
       // A disabled native entry still carries user settings. Leave it alone unless uninstalling.
       if (!enabled && exists && object(existing).enabled === false && !only?.removing) continue;
       if (!enabled || port !== undefined) {
+        if (exists && !only?.removing && !previewOnly) {
+          item.suspended[agent.id] = await secretFile(store, { entry: JSON.stringify(existing) });
+        }
         delete item.owned[agent.id];
         if (exists) edits.push({ path: [agent.key, item.id], value: undefined });
         continue;
       }
-      const compiled = render(item.definition, values);
-      if (exists && sameDefinition(decode(agent, existing), compiled, values)) {
-        if (object(existing).enabled !== false) continue;
-        const value = { ...object(existing), enabled: true };
-        item.owned[agent.id] = digest(value);
-        edits.push({ path: [agent.key, item.id, 'enabled'], value: true });
-        continue;
+      const saved = item.suspended[agent.id];
+      let native = exists ? object(existing) : undefined;
+      if (!native && saved) {
+        try { native = object(JSON.parse((await readSecrets(store, saved)).entry)); }
+        catch { throw Error(`无法解密 ${agent.label} 的 ${item.id} 原生配置，请检查 vault.key`); }
       }
-      const value = encode(agent, compiled);
-      // Preserve client-specific options (timeouts, tool filters, etc.) on managed updates.
-      if (exists) {
-        for (const [key, field] of Object.entries(object(existing))) {
+      const desired = clientDefinition(item, agent.id);
+      delete item.suspended[agent.id];
+      let value: Obj;
+      if (native && sameDefinition(decode(agent, native), desired, values)) {
+        if (exists && native.enabled !== false) continue;
+        value = native.enabled === false ? { ...native, enabled: true } : native;
+        if (exists) {
+          item.owned[agent.id] = digest(value);
+          edits.push({ path: [agent.key, item.id, 'enabled'], value: true });
+          continue;
+        }
+      } else {
+        value = encode(agent, render(desired, values));
+        for (const [key, field] of Object.entries(native ?? {})) {
           if (!managedMcpFields.has(key) && !Object.hasOwn(value, key)) value[key] = field;
         }
       }
@@ -459,15 +563,29 @@ export async function syncPlan(store: Store, state: State, only?: SyncScope, sta
     }
   }
   if (port !== undefined || gateway.port !== undefined || mode) {
-    const backends = Object.fromEntries(state.mcps.filter(item => port !== undefined && item.enabled.length).map(item => {
-      const config = render(item.definition, values);
-      const tags = [...new Set(item.enabled.map(agent => 'smm-' + agent.toLowerCase()))].sort();
-      if (config.transport === 'stdio') {
-        const { transport: _transport, ...stdio } = config;
-        return [item.id, { type: 'stdio', ...stdio, tags }];
+    const backends: Record<string, Obj> = Object.create(null);
+    const reserved = new Set(state.mcps.map(item => item.id));
+    for (const item of port === undefined ? [] : state.mcps) {
+      const groups = new Map<string, { config: Definition; tags: Set<string>; custom: boolean }>();
+      for (const agent of item.enabled) {
+        const config = render(clientDefinition(item, agent), values);
+        const key = digest(config);
+        const group = groups.get(key) ?? { config, tags: new Set<string>(), custom: true };
+        group.tags.add('smm-' + agent.toLowerCase());
+        if (!item.overrides[agent]) group.custom = false;
+        groups.set(key, group);
       }
-      return [item.id, { type: config.transport, url: config.url, headers: config.headers, tags }];
-    }));
+      for (const { config, tags, custom } of groups.values()) {
+        let name = item.id;
+        if (custom) {
+          name += '--' + [...tags].sort()[0];
+          while (reserved.has(name)) name += '-';
+          reserved.add(name);
+        }
+        const { transport, ...fields } = config;
+        backends[name] = { type: transport, ...fields, tags: [...tags].sort() };
+      }
+    }
     const backendChange = await store.change(store.gatewayConfig, file(json({ mcpServers: backends })));
     const previous = fingerprint(backendChange.before);
     const configFingerprint = fingerprint(backendChange.after);
@@ -490,7 +608,7 @@ export async function sync(store: Store, check = false, expectedPlan?: string) {
   const action = async () => {
     const state = await store.state();
     const { changes } = await legacyPlan(store, state);
-    const plan = [...changes, ...await syncPlan(store, state, undefined, changes)];
+    const plan = [...changes, ...await syncPlan(store, state, undefined, changes, undefined, check)];
     const planId = digest(plan.map(change => [change.path, fingerprint(change.before), fingerprint(change.after)]));
     if (expectedPlan !== undefined && expectedPlan !== planId) throw Error('同步内容已变动，请重新预览后再应用');
     return { changes: preview(plan), planId, snapshot: check ? null : await store.commit('同步资产', [...plan, ...await store.registryChanges(state)]) };

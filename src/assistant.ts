@@ -118,7 +118,7 @@ export async function prepareAssistant(store: Store, request: string, preview = 
   return store.locked(async () => {
     signal?.throwIfAborted();
     const state = await store.state();
-    const names = [...secretNames(json(state.mcps.map(item => item.definition))), 'OPENAI_API_KEY', 'CODEX_API_KEY'];
+    const names = [...secretNames(json(state.mcps.map(item => [item.definition, item.overrides]))), 'OPENAI_API_KEY', 'CODEX_API_KEY'];
     const secrets = [...Object.values(await vault(store)), ...names.map(name => process.env[name] ?? '')];
     const mirrors = join(store.workspace, 'skills');
     await mkdir(mirrors, { recursive: true, mode: 0o700 });
@@ -354,7 +354,7 @@ function repairVersion(state: State, issue: Proposal) {
     const mcp = state.mcps.find(item => keyOf('mcp', item.id) === target);
     const skill = state.skills.find(item => keyOf('skill', item.id) === target);
     if (!mcp && !skill) throw Error('资产不存在：' + target);
-    return mcp ? [mcp.definition, mcp.enabled] : skill;
+    return mcp ? [mcp.definition, mcp.overrides, mcp.enabled] : skill;
   }));
 }
 
